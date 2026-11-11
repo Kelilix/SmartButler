@@ -71,6 +71,31 @@ class VoiceAdapterConfig:
     max_segment_duration_ms: int = 30000
     buffer_max_ms: int = 5000
 
+    # 🆕 2026-11-11 (L3 barge-in):打断相关参数。
+    #
+    # ## 问题
+    # 管家说话时,麦克风会录到**管家自己的声音**(声学回声)。
+    # 如果直接用 VAD 判断"有人在说话",管家会**打断自己**。
+    #
+    # ## 方案:双阈值能量判定
+    # 播放期间持续统计麦克风 RMS,作为**回声基线**。
+    # 只有当某一块的 RMS **显著超过基线**(倍数 + 绝对下限)时,
+    # 才认为"用户真的在插嘴",触发打断。
+    #
+    # 物理依据:用户离麦克风比扬声器近,插嘴时混音的能量明显更高。
+    #
+    # ⚠️ 这是**启发式**,不是 AEC。没有硬件 AEC 时这是软件层能达到的较好水平。
+    #    如果误判率不满意,升级路径是引入 WebRTC AEC。
+    barge_in_enabled: bool = True
+    #: 触发打断所需的 RMS 相对基线的倍数
+    barge_in_energy_ratio: float = 3.0
+    #: 触发打断所需的 RMS 绝对下限(避免基线极低时噪声误触发)
+    barge_in_min_rms: float = 0.02
+    #: 连续多少块超过阈值才确认打断(防瞬时爆音误触发)
+    barge_in_trigger_chunks: int = 3
+    #: 回声基线的 EMA 系数(0~1,越小越平滑)
+    barge_in_baseline_alpha: float = 0.1
+
     # 调试
     debug_audio_path: str | None = None  # 调试用:写原始音频到文件
 

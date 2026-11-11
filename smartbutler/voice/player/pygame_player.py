@@ -43,6 +43,8 @@ class PygameAudioPlayer(BaseAudioPlayer):
         self._stream = None
         self._initialized = False
         self._sample_rate: int | None = None
+        #: 当前正在播放的 Sound(用于打断)。
+        self._current_sound = None
         super().__init__()
 
     def _ensure_init(self, sample_rate: int | None = None) -> None:
@@ -126,12 +128,27 @@ class PygameAudioPlayer(BaseAudioPlayer):
 
         try:
             sound = pygame.mixer.Sound(path)
+            self._current_sound = sound
             sound.play()
-            # 等待播放完成
+            # 等待播放完成(可被打断)
             while pygame.mixer.get_busy():
+                if self._interrupted:
+                    sound.stop()
+                    break
                 pygame.time.delay(50)
         except Exception as e:
             raise AudioPlayerError(f"Failed to play {path}: {e}") from e
+        finally:
+            self._current_sound = None
+
+    def interrupt(self) -> None:
+        """✅ 支持打断 —— pygame 的 ``Sound.stop()`` 能立即停止发声。
+
+        ⚠️ ``pygame.mixer.Sound.stop()`` 必须在**主线程**调用。
+        这里只置标志,由播放循环里的 ``sound.stop()`` 实际执行
+        (播放循环跑在 executor 线程,但 ``pygame.mixer`` 的 stop 是线程安全的)。
+        """
+        self._interrupted = True
 
     async def close(self) -> None:
         """释放 pygame 资源。"""

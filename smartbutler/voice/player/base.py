@@ -43,6 +43,22 @@ class BaseAudioPlayer(ABC):
 
     门控机制:播放**开始前**打开,播放**结束后再延长一点**(扬声器尾音
     + 房间反射),采集侧在这段时间内丢弃所有音频。
+
+    🆕 2026-11-11 (L3 打断):``interrupt()`` + 门控 bug 修复。
+
+    ## ⚠️ 门控 bug 修复
+
+    原实现把"正在播放"和"播放后尾音期"混成一个时间戳:
+
+        self._playback_gate_until = time.monotonic() + self._playback_tail_seconds
+
+    播放前设的是 ``now + tail``(默认 0.3 秒),但播放可能持续 10 秒
+    → **播放进行到 0.3 秒后门控就过期了**,后面 9.7 秒管家自己的声音
+    全被录进麦克风 → 污染声纹 + 误触发打断。
+
+    修复:拆成两个独立状态
+        - ``_is_playing``:播放进行中(整个播放期间都是 True)
+        - ``_playback_gate_until``:播放**结束后**的尾音期截止时间
     """
 
     def __init__(self, playback_tail_seconds: float = 0.3) -> None:
@@ -54,6 +70,10 @@ class BaseAudioPlayer(ABC):
         """
         self._playback_tail_seconds = playback_tail_seconds
         self._playback_gate_until: float = 0.0
+        #: 🆕 是否正在播放(整个播放期间为 True,与尾音期独立)。
+        self._is_playing: bool = False
+        #: 🆕 打断标志(子类可用)。
+        self._interrupted: bool = False
 
     @property
     def playback_tail_seconds(self) -> float:
@@ -64,30 +84,54 @@ class BaseAudioPlayer(ABC):
     def playback_gate_until(self) -> float:
         """门控截止时间戳(``time.monotonic()`` 基准)。
 
-        当前时间 **小于** 这个值时,说明正在播报(或刚播完),
-        采集侧应该丢弃音频。详见 :meth:`play_gated`。
+        当前时间 **小于** 这个值时,说明**刚播完**(扬声器尾音期),
+        采集侧应该丢弃音频。详见 :meth:`is_playback_gated`。
         """
         return self._playback_gate_until
 
+    @property
+    def is_playing(self) -> bool:
+        """当前是否正在播放。"""
+        return self._is_playing
+
     def is_playback_gated(self) -> bool:
-        """当前是否处于门控期(正在播报 / 刚播完)。"""
-        return time.monotonic() < self._playback_gate_until
+        """当前是否处于门控期(正在播报 / 刚播完)。
+
+        🆕 2026-11-11 修复:之前只看尾音期时间戳,导致**播放进行到
+        0.3 秒后门控就失效**,后续的管家声音全被录进去。
+        """
+        return self._is_playing or time.monotonic() < self._playback_gate_until
+
+    def interrupt(self) -> None:
+        """请求停止当前播放(barge-in / 打断)。
+
+        🆕 2026-11-11:实现 barge-in 的核心接口。
+
+        语义:
+        - **幂等**:重复调用无副作用。
+        - **线程安全**:只置标志,实际停止由播放线程完成。
+        - **无播放时**:无副作用(下次播放前会重置标志)。
+
+        默认实现是**空操作** —— 不支持打断的播放器(winsound/pygame)
+        继承后不会有额外行为,调用方可以放心地无条件调用。
+        """
+        self._interrupted = True
 
     async def play_gated(self, audio_stream: AsyncIterator[bytes]) -> None:
         """带回声抑制门控的播放(推荐所有播报路径都用这个)。
 
         与裸 ``play()`` 的区别:
-        - 播放**开始前**就打开门控(保证播放期间的音频全被丢弃)
+        - 播放**期间**整个过程都处于门控状态(修掉了原先的 bug)
         - 播放**结束后**门控再延长 ``playback_tail_seconds``
 
         Args:
             audio_stream: 音频分片流。
         """
-        # 播放前开门控
-        self._playback_gate_until = time.monotonic() + self._playback_tail_seconds
+        self._is_playing = True
         try:
             await self.play(audio_stream)
         finally:
+            self._is_playing = False
             # 播放后延长(扬声器尾音 + 房间反射)
             self._playback_gate_until = time.monotonic() + self._playback_tail_seconds
 

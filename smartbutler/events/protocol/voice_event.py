@@ -131,6 +131,22 @@ class VoiceEvent(BaseEvent):
         description="用户输入代次(严格单调递增的毫秒时间戳,0=未知)",
     )
 
+    # 🆕 2026-11-11 (L3):这句是不是"纯应答"(嗯/对/好的)。
+    #
+    # 语义:用户只是在应答管家的话,没有新诉求。
+    #   True  = 纯应答 → 不升级代次 → 管家正在播的回复**照播**
+    #   False = 正常输入
+    #
+    # 用途:
+    #   - L1/L2:纯应答不升级代次,避免把管家正在算的回复作废
+    #   - LLM:知道这是应答,可以回得更简短("是,主人")
+    #
+    # 判定见 voice/backchannel.py(白名单 + 完整匹配,零 LLM 调用)。
+    is_backchannel: bool = Field(
+        default=False,
+        description="是否为纯应答(如'嗯''对''好的'),True=不应打断当前回复",
+    )
+
     @classmethod
     def make(
         cls,
@@ -151,6 +167,7 @@ class VoiceEvent(BaseEvent):
         suggest_enrollment: bool = False,
         enrollment_reason: str = "",
         generation: int = 0,
+        is_backchannel: bool = False,
     ) -> VoiceEvent:
         """工厂方法。
 
@@ -161,6 +178,9 @@ class VoiceEvent(BaseEvent):
         告诉 Agent"这个人是陌生人,可以问要不要录声纹"。**不代表已采集**。
 
         🆕 2026-11-10: ``generation`` 传入用户输入代次号(L1/L2 打断用)。
+
+        🆕 2026-11-11 (L3): ``is_backchannel`` 标记这是纯应答(嗯/对/好的),
+        LLM 可以据此回得更简短。
         """
         topic = f"voice.{action.value}"
         return cls(
@@ -182,6 +202,7 @@ class VoiceEvent(BaseEvent):
             suggest_enrollment=suggest_enrollment,
             enrollment_reason=enrollment_reason,
             generation=generation,
+            is_backchannel=is_backchannel,
         )
 
     def to_user_input(self) -> str:

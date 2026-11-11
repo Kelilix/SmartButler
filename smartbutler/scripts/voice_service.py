@@ -357,6 +357,21 @@ async def create_voice_service(config: VoiceServiceConfig):
         device_id=config.device_id,
         # 🆕 2026-11-10:同一个 tracker → 播报前能判断回复是否已过时(L2)
         generation_tracker=generation_tracker,
+        # 🆕 2026-11-11 (L4):非阻塞投递。
+        #
+        # 为什么必须非阻塞:
+        #   AnswerRouter.route() 会 await adapter.push(),
+        #   而 push() 阻塞式播放会一直等到**音频播完**(10~14 秒)。
+        #   EventBus 消费循环是串行的 → 播放期间整个事件总线被卡住。
+        #
+        #   实测现象(2026-11-11):
+        #     用户问"后天是星期几" → 管家开始播
+        #     用户问"大后天是星期几" → 进队列,但没人处理
+        #     前一条播完 → 才开始处理后一条 → 管家依次回了两个答案
+        #
+        # 非阻塞后:播放跑在后台,事件处理不再被卡住。
+        # 代次仲裁保证只有最新的会被播出。
+        blocking=False,
     )
 
     # 7. 创建 DeviceRegistry + AnswerRouter
@@ -657,25 +672,41 @@ def _create_real_components(config: VoiceServiceConfig):
 
 
 def _create_player():
-    """智能创建播放器:Windows → winsound 优先,非 Windows → pygame。
+    """智能创建播放器。
 
-    选型依据:
-    - Windows: winsound 是标准库(零依赖),且能把 Edge TTS 的 MP3 转码成 WAV 播放,
-      不需要额外装包。pygame 在 Python 3.14 上没有预编译 wheel,装不上。
-    - 非 Windows: 没有 winsound,只能用 pygame。
+    选型顺序(按「能否打断」优先级):
+
+    1. **waveOut**(Windows):✅ **支持打断** —— ``waveOutReset`` 能立即停声,
+       是实现 barge-in(用户插嘴→管家立刻闭嘴)的唯一选择。
+    2. **winsound**(Windows):标准库零依赖,但 ``PlaySound`` 同步阻塞且
+       **无法中途打断** —— 只作为 waveOut 不可用时的降级。
+    3. **pygame**(全平台):``Sound.stop()`` 能打断,但 Python 3.14 上
+       没有预编译 wheel(最高 cp313),装不上。
+
+    🆕 2026-11-11 (L3):waveOut 提升为首选。
     """
-    # 1) Windows:优先 winsound(标准库,零依赖)
+    # 1) Windows:优先 waveOut(唯一支持打断的)
     if sys.platform == "win32":
+        try:
+            from smartbutler.voice.player.waveout_player import WaveOutAudioPlayer
+
+            player = WaveOutAudioPlayer()
+            logger.info("  ✓ WaveOutAudioPlayer (支持打断,winmm.dll)")
+            return player
+        except Exception as e:
+            logger.warning("  ⚠ WaveOutAudioPlayer 不可用: %s", e)
+
+        # waveOut 失败 → 降级 winsound(不支持打断)
         try:
             from smartbutler.voice.player.winsound_player import WinsoundAudioPlayer
 
             player = WinsoundAudioPlayer()
-            logger.info("  ✓ WinsoundAudioPlayer (Windows 标准库,零依赖)")
+            logger.info("  ✓ WinsoundAudioPlayer (Windows 标准库,不支持打断)")
             return player
         except Exception as e:
             logger.warning("  ⚠ WinsoundAudioPlayer 不可用: %s", e)
 
-        # Windows 上 winsound 失败,再试 pygame
+        # Windows 上都失败,再试 pygame
         try:
             from smartbutler.voice.player.pygame_player import PygameAudioPlayer
 
@@ -698,7 +729,7 @@ def _create_player():
 
     # 3) 都失败了
     logger.error("  ✗ 所有播放器都不可用!")
-    logger.error("    建议: Windows 用 winsound(无需安装);其他平台 pip install pygame")
+    logger.error("    建议: Windows 用 waveOut(标准库);其他平台 pip install pygame")
     return None
 
 
@@ -925,6 +956,24 @@ def main():
             else f"{config.stale_window_seconds:.1f}s 宽松模式"
         ),
     )
+
+    # 🆕 2026-11-11:延迟提示。
+    #
+    # 用户反馈"回复慢",实测延迟构成(2026-11-11 日志):
+    #     VAD 静音等待  1500ms  ← 最大的一块,可通过 env 调
+    #     声纹识别       160ms
+    #     记忆召回       180ms  ← 已并行化
+    #     LLM 首轮      ~2100ms
+    #
+    # 静音等待是唯一"纯浪费"的一段 —— 用户说完后必须干等。
+    # 900ms 对中文连续说话足够(句间停顿通常 300~500ms)。
+    if config.silence_timeout_ms > 900:
+        logger.info(
+            "  💡 延迟提示:     静音等待 %sms 是当前最大延迟源,"
+            " 调到 900 可省 %sms (env=SMARTBUTLER_VOICE_SILENCE_TIMEOUT_MS)",
+            config.silence_timeout_ms,
+            config.silence_timeout_ms - 900,
+        )
 
     asyncio.run(run_voice_service(config))
 

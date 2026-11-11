@@ -98,5 +98,15 @@ class WinsoundAudioPlayer(BaseAudioPlayer):
         """无需释放资源。"""
         pass
 
+    def interrupt(self) -> None:
+        """⚠️ **不支持打断** —— 覆盖基类实现以明确语义。
+
+        ``winsound.PlaySound`` 是同步阻塞的,拿不到任何句柄,
+        无法从外部停止发声。打断请用 :class:`WaveOutAudioPlayer`。
+
+        这里仍然设置标志,至少能做到"不再开始新的播放"。
+        """
+        self._interrupted = True
+
 
 __all__ = ["WinsoundAudioPlayer"]

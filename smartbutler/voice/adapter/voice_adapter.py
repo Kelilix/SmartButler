@@ -44,6 +44,7 @@ from smartbutler.events.core.event import SpeakerInfo
 from smartbutler.events.core.event_bus import EventBus
 from smartbutler.events.protocol.voice_event import VoiceAction, VoiceEvent
 from smartbutler.voice.adapter.config import VoiceAdapterConfig
+from smartbutler.voice.backchannel import is_backchannel as is_backchannel_text
 from smartbutler.voice.capture.base import AudioSegment
 from smartbutler.voice.generation import GenerationTracker
 from smartbutler.voice.player.base import BaseAudioPlayer
@@ -157,6 +158,30 @@ class VoiceAdapter:
 
         # 播放锁
         self._speaking_lock = asyncio.Lock()
+
+        # 🆕 2026-11-11 (L3 barge-in):打断检测状态。
+        #
+        # ## 为什么需要
+        # 管家说话时,麦克风会录到**管家自己的声音**(声学回声)。
+        # 直接用 VAD 判断会 → 管家打断自己。
+        #
+        # ## 方案:回声基线 + 双阈值
+        # 播放期间持续统计麦克风 RMS 作为**回声基线**(EMA 平滑)。
+        # 某块 RMS **同时超过**「基线 × 倍数」和「绝对下限」,
+        # 且**连续 N 块**都超 → 判定为用户插嘴 → 触发打断。
+        #
+        # ⚠️ 启发式,非 AEC。升级路径:引入 WebRTC AEC。
+        self._barge_in_enabled: bool = config.barge_in_enabled
+        self._barge_in_energy_ratio: float = config.barge_in_energy_ratio
+        self._barge_in_min_rms: float = config.barge_in_min_rms
+        self._barge_in_trigger_chunks: int = config.barge_in_trigger_chunks
+        self._barge_in_baseline_alpha: float = config.barge_in_baseline_alpha
+        #: 回声基线 RMS(EMA)。0 = 还没建立基线
+        self._echo_baseline_rms: float = 0.0
+        #: 连续超阈值的块数(用于确认打断)
+        self._barge_in_streak: int = 0
+        #: 本轮是否已经触发过打断(避免重复触发)
+        self._barge_in_fired: bool = False
 
         # 🆕 Phase 7.6: 声纹采集模式
         self._enrollment_mode = False
@@ -415,6 +440,16 @@ class VoiceAdapter:
             if is_speech:
                 speech_chunks += 1
 
+            # 🆕 2026-11-11 (L3 barge-in):打断检测。
+            #
+            # 放在最前面 —— 打断是**最高优先级**,一旦触发就该立刻停声,
+            # 不管后面 VAD 判定成什么。
+            #
+            # 逻辑:
+            #   1. 没在播报 → 不需要打断(但要维护基线)
+            #   2. 在播报 → 用「回声基线 + 双阈值 + 连续 N 块」判定
+            await self._maybe_trigger_barge_in(chunk.audio, is_speech)
+
             if chunk_count <= 3 or chunk_count % 50 == 0:
                 rms = float(np.sqrt(np.mean(chunk.audio**2)))
                 logger.info(
@@ -581,8 +616,24 @@ class VoiceAdapter:
         #
         # 用 issue_for 而不是手写 generation=await issue():
         # 保证代次号只有 tracker 一个来源,不会与事件字段脱节。
-        generation = await self._generation.issue()
-        self._last_generation = generation
+        #
+        # 🆕 2026-11-11 (L3):纯应答("嗯""对""好的")**不升级代次**。
+        #
+        # 理由:应答不携带新信息,不该让管家正在算/正在播的回复作废。
+        # 这类输入沿用当前代次 → L2 判定"还是最新的" → 旧回复照播。
+        #
+        # ⚠️ 白名单判定见 voice/backchannel.py —— 必须完整匹配,
+        #    "不对""等等"这类纠正/打断意图**不在白名单**里,能正常打断。
+        is_backchannel = is_backchannel_text(asr_result)
+        if is_backchannel:
+            generation = self._last_generation
+            logger.info(
+                "🤝 识别为纯应答(不升级代次): %r",
+                asr_result[:30],
+            )
+        else:
+            generation = await self._generation.issue()
+            self._last_generation = generation
 
         # 发布 VoiceEvent
         # 🆕 2026-11-01: user_id 传声纹识别出的说话人(不再是写死的设备归属人)
@@ -604,6 +655,7 @@ class VoiceAdapter:
             ),
             enrollment_reason=enroll_reason,
             generation=generation,
+            is_backchannel=is_backchannel,
         )
         await self._bus.publish(event)
 
@@ -943,6 +995,166 @@ class VoiceAdapter:
         """清除冷却(用户后来同意了 / 重新采集时用)。"""
         self._consent_cooldown.pop(self._consent_cooldown_key(user_id), None)
 
+    async def _maybe_trigger_barge_in(self, audio: np.ndarray, is_speech: bool) -> None:
+        """播放期间的打断检测 —— 判断用户是不是真的在插嘴。
+
+        ## 为什么不能直接用 VAD
+
+        管家通过扬声器说话时,麦克风会录到**管家自己的声音**(声学回声)。
+        直接用 VAD → 管家打断自己 → 用户听到管家说半句就停住。
+
+        ## 判定方案:回声基线 + 双阈值 + 连续 N 块
+
+        1. **回声基线**:播放期间持续用 EMA 更新麦克风 RMS 的基线。
+           基线 ≈ "房间里的回声有多响"。
+        2. **双阈值**:某块 RMS 必须**同时**超过
+           ``基线 × barge_in_energy_ratio`` 和 ``barge_in_min_rms``。
+           - 倍数阈值:相对判断,适应不同房间/音量
+           - 绝对下限:基线极低时(安静房间)防止噪声误触发
+        3. **连续 N 块**:防止瞬时爆音/关门声误触发。
+
+        物理依据:用户离麦克风通常比扬声器近,插嘴时混音能量明显更高。
+
+        ## ⚠️ 局限
+
+        这是**启发式**,不是真正的 AEC(声学回声消除)。
+        - 扬声器离麦克风极近 / 用户离麦克风很远 → 误判率上升
+        - 用户用正常音量说话 → 可能检测不到(漏判,用户需重复)
+        - 升级路径:引入 WebRTC AEC 做真正的回声消除
+
+        Args:
+            audio: 当前音频块。
+            is_speech: VAD 判定结果。
+        """
+        if not self._barge_in_enabled:
+            return
+
+        player = self._player
+        if player is None:
+            return
+
+        # 门控判定器(兼容老 player 实现)
+        checker = getattr(player, "is_playback_gated", None)
+
+        # 计算 RMS
+        if audio.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(audio**2)))
+
+        # 没在播报 → 只维护基线(为下次播报做准备),不触发打断
+        #
+        # ⚠️ 兼容老的 player 实现:优先用 ``is_playing``,
+        # 没有就用「门控期」近似判断(播放期间门控一定开着)。
+        is_playing = getattr(player, "is_playing", None)
+        if is_playing is None:
+            is_playing = bool(checker()) if checker is not None else False
+        if not is_playing:
+            # 播放期间才有回声,不在播放时基线应该衰减到 0
+            self._echo_baseline_rms = 0.0
+            self._barge_in_streak = 0
+            self._barge_in_fired = False
+            return
+
+        # 已触发过 → 不重复触发
+        if self._barge_in_fired:
+            return
+
+        # VAD 没命中 → 不是语音,只更新基线
+        if not is_speech:
+            alpha = self._barge_in_baseline_alpha
+            self._echo_baseline_rms = (
+                alpha * rms + (1 - alpha) * self._echo_baseline_rms
+            )
+            self._barge_in_streak = 0
+            return
+
+        # 更新回声基线(EMA)
+        alpha = self._barge_in_baseline_alpha
+        baseline = self._echo_baseline_rms
+        if baseline <= 0:
+            # 基线还没建立 → 用当前值当基线,本块不判定
+            self._echo_baseline_rms = rms
+            return
+        self._echo_baseline_rms = alpha * rms + (1 - alpha) * baseline
+
+        # 双阈值判定
+        threshold = max(
+            baseline * self._barge_in_energy_ratio,
+            self._barge_in_min_rms,
+        )
+        if rms > threshold:
+            self._barge_in_streak += 1
+        else:
+            self._barge_in_streak = 0
+            return
+
+        if self._barge_in_streak < self._barge_in_trigger_chunks:
+            return
+
+        # ── 确认打断 ──
+        self._barge_in_fired = True
+        logger.info(
+            "🛑 检测到用户插嘴 → 打断播报 (RMS=%.4f, 基线=%.4f, 阈值=%.4f, 连续%d块)",
+            rms,
+            baseline,
+            threshold,
+            self._barge_in_streak,
+        )
+
+        # 立即停止发声(waveOutReset 是同步的,毫秒级)
+        #
+        # ⚠️ 兼容老的 player 实现:没有 interrupt() 就跳过
+        #    (只有 waveOut / pygame 这类支持打断的播放器才需要)。
+        interrupter = getattr(player, "interrupt", None)
+        if interrupter is not None:
+            interrupter()
+        # 通知自己的播放路径也停下。
+        #
+        # ⚠️ 这里**不能**永久置位:``_interrupt_event`` 被 set 后,
+        # 后续所有 ``speak()`` 都会因为 ``is_set()`` 而跳过播放。
+        #
+        # 用 ``call_later`` 而不是 ``call_soon``:给当前这次播放
+        # 留出时间窗口去看到 set 标志(``call_soon`` 会在下一个
+        # 迭代就清掉,可能播放协程还没来得及检查)。
+        self._interrupt_event.set()
+        asyncio.get_running_loop().call_later(0.5, self._interrupt_event.clear)
+
+        # 🆕 2026-11-11 (L3 fix):打断瞬间就推进代次号。
+        #
+        # ## 为什么必须在这里做
+        # 代次号原本只在 ``_flush_buffer``(用户**说完话**、ASR 出结果)才签发。
+        # 但打断发生在用户**说话过程中**:
+        #
+        #     T0  用户开始插嘴(管家正在播 B)
+        #     T1  🛑 打断触发 → waveOutReset,B 的音频停了
+        #     T2  ⬜ ← **这里有 2~3 秒空窗**(用户还在说话,ASR 还没出结果)
+        #     T3  用户说完 → _flush_buffer → 签发 D 的代次
+        #
+        # 在 T2 这个窗口里,代次号**还是旧的** → 队列里和 LLM 处理中的
+        # 旧回复(C 等)检查代次时发现"我still是最新的" → **照播不误** ❌
+        #
+        # 这就是用户看到的"打断后管家播的是 B/C 而不是 D"。
+        #
+        # ## 修复
+        # 打断确认的**那一刻**就签发新代次 → 所有在途旧回复立即作废:
+        #     - L1:EventBus 队列里的旧事件被丢弃
+        #     - L2:正在算的旧回复,算完发现过期 → 不播
+        #
+        # ⚠️ 用户说完话后 ``_flush_buffer`` 会**再签发一个新代次**
+        #    (ASR 结果通常不是 backchannel)→ 新代次 > 打断代次 → 正常处理 ✅
+        await self._generation.issue()
+        # ⚠️ 同步更新 ``_last_generation``。
+        #
+        # 否则:打断推进了代次,但 ``_last_generation`` 还是旧值。
+        # 若用户插嘴后说的恰好是 backchannel("嗯"),``_flush_buffer``
+        # 会复用旧的 ``_last_generation`` → 事件代次 < latest →
+        # 被判为过期 → **用户的发言被丢弃** ❌
+        self._last_generation = self._generation.latest_seq()
+        logger.info(
+            "🔄 打断已推进代次号,作废所有在途旧回复: generation=%d",
+            self._last_generation,
+        )
+
     def _is_playback_gated(self) -> bool:
         """当前是否处于回声抑制门控期(正在播报 / 刚播完)。
 
@@ -950,11 +1162,24 @@ class VoiceAdapter:
         因为 Agent 正常回复走 ``TTSOutputAdapter`` → player,
         和 ``VoiceAdapter.speak()`` 共用同一个 player 实例。
 
+        🆕 2026-11-11:改用 player 的 ``is_playback_gated()``。
+        旧实现只看 ``playback_gate_until``(尾音期时间戳),
+        **播放进行到 0.3 秒后门控就失效** → 后续管家声音全被录进去。
+
+        ⚠️ 用 ``getattr`` 探测,保证老的 player 实现(测试里的 FakePlayer、
+        第三方实现)不实现新方法时也不会炸。
+
         没有 player 时返回 False(没在播报)。
         """
         player = self._player
         if player is None:
             return False
+
+        checker = getattr(player, "is_playback_gated", None)
+        if checker is not None:
+            return bool(checker())
+
+        # 兼容老实现:只看尾音期时间戳
         gate_until = getattr(player, "playback_gate_until", None)
         if gate_until is None:
             return False

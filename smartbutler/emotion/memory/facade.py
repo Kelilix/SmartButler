@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -498,43 +499,69 @@ class MemoryFacade:
         单条 fact 的上限由 ``SMARTBUTLER_MEMORY_MAX_FACT_CHARS`` 控制,
         默认 0 = 不截断。
         """
-        # ---- 1. 短期库 view(2.5.1.2)----
+        # ---- 1 & 2. 短期库 view + 长期库 recall(🆕 2026-11-11 并行化)----
+        #
+        # ## 为什么并行
+        # 实测日志(2026-11-11)显示这两个步骤串行时:
+        #     short_term_view.build_window  →  2ms
+        #     facade.recall                  →  180ms(含 embedding HTTP 往返)
+        #
+        # 两者**互不依赖**(一个查 SQLite,一个查 Qdrant + 调 embedding API),
+        # 串行等于白等。并行后长期召回的 180ms 能被短期窗口"藏"掉。
+        #
+        # 对语音场景的意义:每次回复前的记忆准备耗时从 ~200ms 降到 ~180ms,
+        # 且短期窗口变慢时不再叠加。
         short_block = ""
         logger.info("facade.format_for_prompt start session=%s has_ctx=%s",
                     ctx.session_id if ctx else None, ctx is not None)
-        view = await self._ensure_short_term_view()
-        if view is not None and ctx and ctx.session_id:
-            try:
-                from smartbutler.emotion.memory.short_term_view import (
-                    build_short_term_prompt_block,
-                )
-                window = await view.build_window(
-                    current_session_id=ctx.session_id,
-                    current_user_input=query,
-                    # ⚠️ 不要在这里传 n_prior_tasks / n_completed_tasks /
-                    # n_chitchat_tasks —— build_window 的 call-time 参数优先级
-                    # 高于构造参数(``n_prior if n_prior_tasks is None else ...``),
-                    # 一旦在这里写死,facade 构造时收到的
-                    # MemorySettings.{n_prior_tasks,n_completed_tasks,n_chitchat_tasks}
-                    # 会被静默丢弃,.env 改了也不生效(踩过)。
-                    # 不传 → 走 ShortTermView 构造时注入的那组值。
-                    user_id=ctx.user_id,
-                )
-                short_block = build_short_term_prompt_block(window)
-                logger.info("facade.format_for_prompt short_block len=%d", len(short_block))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("facade.short_term_block_failed: %s", e)
-                short_block = ""
-        elif view is None:
-            logger.warning("facade.format_for_prompt short_view_unavailable")
-        elif not ctx or not ctx.session_id:
-            logger.warning("facade.format_for_prompt no_session_id_in_ctx")
 
-        # ---- 2. 长期库 recall(原有逻辑)----
-        hits = await self.recall(query, ctx=ctx, k=k)
-        long_block = ""
-        if hits:
-            long_block = self._render_long_block(hits)
+        async def _build_short_block() -> str:
+            """短期窗口(SQLite + LLM 边界判定)。"""
+            block = ""
+            view = await self._ensure_short_term_view()
+            if view is not None and ctx and ctx.session_id:
+                try:
+                    from smartbutler.emotion.memory.short_term_view import (
+                        build_short_term_prompt_block,
+                    )
+                    window = await view.build_window(
+                        current_session_id=ctx.session_id,
+                        current_user_input=query,
+                        # ⚠️ 不要在这里传 n_prior_tasks / n_completed_tasks /
+                        # n_chitchat_tasks —— build_window 的 call-time 参数优先级
+                        # 高于构造参数(``n_prior if n_prior_tasks is None else ...``),
+                        # 一旦在这里写死,facade 构造时收到的
+                        # MemorySettings.{n_prior_tasks,n_completed_tasks,n_chitchat_tasks}
+                        # 会被静默丢弃,.env 改了也不生效(踩过)。
+                        # 不传 → 走 ShortTermView 构造时注入的那组值。
+                        user_id=ctx.user_id,
+                    )
+                    block = build_short_term_prompt_block(window)
+                    logger.info(
+                        "facade.format_for_prompt short_block len=%d", len(block)
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("facade.short_term_block_failed: %s", e)
+                    block = ""
+            elif view is None:
+                logger.warning("facade.format_for_prompt short_view_unavailable")
+            elif not ctx or not ctx.session_id:
+                logger.warning("facade.format_for_prompt no_session_id_in_ctx")
+            return block
+
+        async def _build_long_block() -> str:
+            """长期召回(Qdrant + embedding API)。"""
+            try:
+                hits = await self.recall(query, ctx=ctx, k=k)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("facade.long_recall_failed: %s", e)
+                return ""
+            return self._render_long_block(hits) if hits else ""
+
+        short_block, long_block = await asyncio.gather(
+            _build_short_block(),
+            _build_long_block(),
+        )
 
         # ---- 3. 🆕 Phase 9: 图通道(人物关系)----
         graph_block = self._render_graph_block(query, ctx=ctx)

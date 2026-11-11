@@ -88,6 +88,8 @@ class TTSOutputAdapter(OutputAdapter):
         device_id: str = "tts_output",
         block_while_speaking: bool = True,
         generation_tracker: GenerationTracker | None = None,
+        blocking: bool = True,
+        play_lock_timeout: float = 30.0,
     ) -> None:
         """构造 TTSOutputAdapter。
 
@@ -102,6 +104,20 @@ class TTSOutputAdapter(OutputAdapter):
                 **必须与 VoiceAdapter / EventBus 用同一个实例**。
                 播报前用它判断"这条回复是否已过时"。
                 None → 不做 L2 检查(行为与改造前一致)。
+            blocking: 🆕 2026-11-11 是否**阻塞等待播放完成**。
+                True(默认)=``push()`` 等到音频播完才返回(老语义)。
+                False=``push()`` 投递后立即返回,播放跑在后台任务里。
+
+                ⚠️ 为什么要这个开关:
+                ``AnswerRouter.route()`` 会 ``await adapter.push()``,
+                而 EventBus 消费循环是串行的 —— 阻塞式播放会让
+                **整个事件总线卡在播放上**(10~14 秒),后续事件全部积压,
+                表现为"管家依次回复了之前的几个问题"+"回复很慢"。
+
+                生产语音场景应该用 ``False``。
+            play_lock_timeout: 🆕 2026-11-11 非阻塞模式下等待播放锁的超时(秒)。
+                超时则放弃这条回复(它通常已经不是最新的了)。
+                None → 用默认值 30 秒。
         """
         self._tts = tts
         self._player = player
@@ -109,10 +125,43 @@ class TTSOutputAdapter(OutputAdapter):
         self._device_id = device_id
         self._block_while_speaking = block_while_speaking
         self._generation_tracker = generation_tracker
+        self._blocking = blocking
+        self._play_lock_timeout = (
+            play_lock_timeout if play_lock_timeout is not None else 30.0
+        )
 
         # 播放锁:防止同时播放多段音频
         self._speaking_lock = asyncio.Lock()
         self._is_speaking = False
+
+        # 🆕 2026-11-11:后台播放任务集合(非阻塞模式)。
+        # 保留引用避免被 GC —— 后台任务没人 await,只靠 event loop 弱引用。
+        self._background_tasks: set[asyncio.Task] = set()
+
+        # 🆕 2026-11-11 (L3 fix):播放代次仲裁。
+        #
+        # ## 要解决的问题
+        # 用户短时间连说 A/B/C/D,回复排队。打断 D 后,管家却播了 B。
+        #
+        # ## 根因
+        # 旧逻辑用「锁是否被持有」判断能不能播:
+        #     if self._speaking_lock.locked(): return   ← 新回复被直接丢弃!
+        #
+        # 但"锁被持有"只说明"**有人在播**",不代表"**播的是哪一代**"。
+        # 场景:
+        #     B 正在播(锁 held) → 用户说 D → D 到达 → 锁还 held → D 被丢弃 ❌
+        #     → 打断后没人播 D,用户听到的是 B 的残骸
+        #
+        # ## 新逻辑:用代次比较代替锁检查
+        #     新代次 > 当前播放代次 → 打断当前,播新的
+        #     新代次 < 当前播放代次 → 丢弃(旧的不该再播)
+        #
+        # 这样"D 打断 B"就变成"新代次 D > B → 打断 B → 播 D" ✅
+        #
+        #: 当前正在播放的回复代次(0 = 没在播)
+        self._playing_generation = 0
+        #: 已被打断作废的代次水位线(<= 它的回复一律不播)
+        self._playback_watermark = 0
 
     @property
     def device_id(self) -> str:
@@ -174,21 +223,162 @@ class TTSOutputAdapter(OutputAdapter):
                 content=reply.content[:50],
             )
             return
-        # 如果正在播放,选择是否等待
-        if self._block_while_speaking:
-            # 等待上一个播放完成
-            if self._speaking_lock.locked():
-                logger.debug("TTSOutputAdapter waiting for previous speech to finish")
-                # 不等待,直接跳过(防止积压)
-                # TODO:可改为排队机制
-                return
-        else:
-            # 打断当前播放
-            if self._speaking_lock.locked():
-                logger.debug("TTSOutputAdapter interrupting current speech")
-                # 取消当前播放
-                # TODO:实现打断机制
 
+        # 🆕 2026-11-11 (L3 fix):播放代次仲裁 —— 替代原来的"锁检查"。
+        #
+        # ## 为什么要换掉"锁检查"
+        # 旧逻辑:
+        #     if self._speaking_lock.locked(): return
+        # "锁被持有"只说明"有人在播",不知道"播的是哪一代"。
+        # 打断后新回复到达,锁还没释放 → **新回复被直接丢弃** ❌
+        # 这就是"打断后管家播的是 B 而不是 D"的根因。
+        #
+        # ## 新逻辑
+        #     新代次 > 当前播放代次 → 打断当前,播新的
+        #     新代次 < 当前播放代次 → 丢弃(旧的已经不该播了)
+        #
+        # 无代次信息时(非语音路径)退化为原来的锁语义。
+        generation = reply.generation
+        if generation > 0:
+            if generation <= self._playback_watermark:
+                # 已被更新的回复打断过 → 这条是旧的,丢弃
+                logger.info(
+                    "TTSOutputAdapter 丢弃被打断的旧回复",
+                    generation=generation,
+                    watermark=self._playback_watermark,
+                    content=reply.content[:50],
+                )
+                return
+
+            # ⚠️ 用 ``_playing_generation`` 判断"有没有在播",**不用** ``_is_speaking``。
+            #
+            # 原因(非阻塞模式):``_is_speaking`` 由后台任务在**真正开始播**时才置位。
+            # 而 ``push()`` 里做仲裁时,后台任务可能还没跑起来 →
+            # ``_is_speaking`` 还是 False → 仲裁会误判"没人在播" → 漏打断。
+            #
+            # ``_playing_generation`` 在 ``push()`` 里就同步设置了(见下),
+            # 语义是"当前占用播放位的是哪一代" —— 0 = 没人占。
+            if self._playing_generation > 0 and generation <= self._playing_generation:
+                # 正在播的更新 → 这条更旧,丢弃
+                logger.info(
+                    "TTSOutputAdapter 丢弃过期回复(正在播更新的)",
+                    generation=generation,
+                    playing_generation=self._playing_generation,
+                    content=reply.content[:50],
+                )
+                return
+
+            if self._playing_generation > 0 and generation > self._playing_generation:
+                # 打断当前,播新的
+                logger.info(
+                    "TTSOutputAdapter 打断当前播报",
+                    playing_generation=self._playing_generation,
+                    new_generation=generation,
+                )
+                # 推进水位线:当前播的这条被作废
+                self._playback_watermark = self._playing_generation
+                if self._player is not None:
+                    self._player.interrupt()
+
+            # ⚠️ 同步占用播放位(不等后台任务)。
+            #
+            # 这一行必须在**投递时**执行,不能等后台任务开始播 ——
+            # 否则连续两条回复会在后台任务启动前都通过仲裁,
+            # 造成"两条同时播"。
+            self._playing_generation = generation
+        elif self._block_while_speaking and self._speaking_lock.locked():
+            # 无代次信息 → 退化为原语义:播放中忽略新指令
+            logger.debug("TTSOutputAdapter waiting for previous speech to finish")
+            return
+        elif not self._block_while_speaking and self._speaking_lock.locked():
+            # 无代次信息 + 非阻塞模式 → 打断当前
+            logger.debug("TTSOutputAdapter interrupting current speech")
+            if self._player is not None:
+                self._player.interrupt()
+
+        # 🆕 2026-11-11 (L4):非阻塞投递模式。
+        #
+        # ## 要解决的问题
+        # ``AnswerRouter.route()`` 会 ``await adapter.push()``,
+        # 而 ``push()`` 会一直等到**音频播完**(10~14 秒)才返回。
+        # 而 EventBus 的消费循环是**串行 await** 的 →
+        # **播放期间整个事件总线被卡住**,后续事件全部积压。
+        #
+        # 用户看到的现象(2026-11-11 实测日志):
+        #     15:32:29  "后天是星期几" 的 LLM 算完 → 开始播
+        #     15:32:32  用户问"大后天是星期几" → 进队列,但没人处理
+        #     15:32:40  前一条播完 → 才开始处理"大后天"
+        #     15:32:56  又播完一条
+        # → 管家依次回复了两个答案,而且每个都慢了十几秒。
+        #
+        # ## 解决方式
+        # 播放放到**后台任务**里跑,``push()`` 立即返回。
+        # EventBus 消费循环不再被播放阻塞 → 新事件能立刻被处理。
+        #
+        # ## 为什么安全
+        # 代次仲裁已经在**上面同步完成**了:
+        #   - 这条要不要播(过期就丢弃)—— 已判定
+        #   - 要不要打断当前 —— 已判定并已调 ``player.interrupt()``
+        # 后台任务只负责"把已经决定要播的内容播出去"。
+        # 后到的更新回复会再次打断它(代次仲裁),不会串台。
+        if not self._blocking:
+            self._spawn_background_play(reply, generation)
+            return
+
+        await self._play_reply(reply, generation)
+
+    def _spawn_background_play(self, reply: ButlerReply, generation: int) -> None:
+        """把播放丢到后台任务(非阻塞模式用)。
+
+        Args:
+            reply: 要播的回复。
+            generation: 该回复的代次号(0 = 无代次)。
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - 不在事件循环里
+            return
+
+        async def _runner() -> None:
+            try:
+                # ⚠️ 加超时保护。
+                #
+                # 正常路径:前一条被打断 → 立刻释放锁 → 这里马上拿到。
+                # 异常路径:前一条的播放没响应 interrupt(比如 player 实现有问题)
+                # → 一直等锁 → 这条回复永远播不出来。
+                #
+                # 超时后直接放弃这条(它已经不是最新的了),不阻塞后续。
+                try:
+                    await asyncio.wait_for(
+                        self._play_reply(reply, generation),
+                        timeout=self._play_lock_timeout,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "TTSOutputAdapter 等待播放锁超时,放弃这条回复",
+                        generation=generation,
+                        content=reply.content[:50],
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "TTSOutputAdapter background play error",
+                    error=str(exc),
+                    content=reply.content[:50],
+                    exc_info=True,
+                )
+
+        task = loop.create_task(_runner())
+        # 保留引用,避免被 GC(后台任务不 await 就没人持有)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _play_reply(self, reply: ButlerReply, generation: int) -> None:
+        """真正播一条回复(持播放锁)。
+
+        Args:
+            reply: 要播的回复。
+            generation: 该回复的代次号(0 = 无代次)。
+        """
         async with self._speaking_lock:
             self._is_speaking = True
             try:
@@ -228,6 +418,13 @@ class TTSOutputAdapter(OutputAdapter):
                 raise TTSOutputError(f"TTS output failed: {e}") from e
             finally:
                 self._is_speaking = False
+                # 🆕 2026-11-11:只有"当前播的还是我"时才清空。
+                #
+                # 如果我在播的时候被更新的回复打断了,``_playing_generation``
+                # 已经被对方改成新代次了 → 这里不能清,否则会把新代次擦掉,
+                # 导致后来的旧回复又可能被放行。
+                if generation <= 0 or generation == self._playing_generation:
+                    self._playing_generation = 0
 
     async def supports(self, reply: ButlerReply) -> bool:
         """OutputAdapter 接口:本适配器支持文本转语音。"""
@@ -235,6 +432,20 @@ class TTSOutputAdapter(OutputAdapter):
 
     async def close(self) -> None:
         """释放资源。"""
+        # 🆕 2026-11-11:先停掉后台播放任务,再关 TTS/player。
+        #
+        # 顺序很重要:后台任务还在跑的话,``player.close()`` 会
+        # 把它正在用的声卡关掉 → 报错。
+        if self._background_tasks:
+            for task in list(self._background_tasks):
+                task.cancel()
+            # 等它们真的结束(忽略 CancelledError)
+            await asyncio.gather(
+                *self._background_tasks,
+                return_exceptions=True,
+            )
+            self._background_tasks.clear()
+
         if self._tts:
             await self._tts.close()
         if self._player:
