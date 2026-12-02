@@ -167,7 +167,25 @@ class VoiceBinding:
 
         # 命中 → 同名消歧
         if not confirm:
-            # 不允许询问 → 建区分节点(走 distinct 逻辑)
+            # 采集完成路径(用户不在场,没法问):
+            # 优先认领**还没绑过声纹**的同名节点 —— 这正是 C 规则要的
+            # "采声纹时看看能不能挂到对应节点上"。
+            # 只有当所有同名节点都已绑过声纹(明显是另一个人)时,
+            # 才建区分节点,避免一张皮。
+            unbound = [n for n in candidates if not n.voice_bound and not n.user_id]
+            if unbound:
+                # 挑主节点(和 resolver 一致:建得早的优先)
+                target = sorted(unbound, key=lambda n: n.created_at or "")[0]
+                ok = self._store.bind_voice(target.node_id, user_id)
+                if ok:
+                    if display_name and display_name not in target.all_names():
+                        self._store.add_alias(target.node_id, display_name)
+                    logger.info(
+                        "graph_binding.claimed_unbound user_id=%s node_id=%s name=%s",
+                        user_id, target.node_id, display_name,
+                    )
+                    return BindOutcome(status="bound", node_id=target.node_id)
+            # 无可认领 → 建区分节点(走 distinct 逻辑)
             return self._create_distinct(
                 user_id=user_id, display_name=display_name, reason="no_confirm"
             )

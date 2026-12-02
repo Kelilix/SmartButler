@@ -94,7 +94,36 @@ _VOICEPRINT_ENROLLMENT_GUIDE = """\
 - 🚫 调用 `enroll_speaker` 时**必须**传 `confirm=true`,否则系统会拒绝采集。
 - 🚫 不要在采集完成前反复调用(系统会自动注册并播报结果)。"""
 
-# 当前会话上下文段(由 orchestrator 注入)
+# 🆕 2026-11-19 (Phase 9 C): 人物节点兜底指引。
+#
+# 为什么需要:LLM 默认把"我妈/我同事李雷"当成普通定语跳过，
+# 图里永远没人。之前"我妈"那轮 has_tool_calls=False 就是这么漏的。
+# 这段只在**有 resolve_person 工具可用时**才注入。
+_PERSON_GRAPH_GUIDE = """\
+## 人物登记(图记忆节点)
+
+用户提到**任何人**（亲属称谓如"我妈/我爸"，名字如"李雷/张女士"，
+泛指如"我同事/我朋友"带具体所指）时，按这套兜底走：
+
+1. **先查图** —— 调 `resolve_person(display_name="对方称呼", relation_type="关系", speaker="当前说话人user_id")`。
+   relation_type 实在判断不出就用 KNOWS，不要因为想不出谓词就不调。
+2. **找到了直接用** —— 返回 ok 且 known=true，说明是老熟人，
+   直接用它继续办事，不要再问"是谁"。
+3. **没找到必须问** —— 返回 ok 且 known=false（新建了无声纹节点），
+   或 needs_confirmation（图里有同名），必须用自然话术追问一句：
+   "你说的妈妈是……？" / "是不是这个人：张伟，我的同事？"
+   等用户回答后再调一次（是→带 candidate_node_id，不是→不带再调一次建区分节点）。
+4. **问不到也不要空过** —— 用户不耐烦/说不清时，保留已建的无 user_id 节点
+   （待以后采到声纹再挂接），不要删边、不要编造全名。
+5. **声纹采集时顺带挂接** —— 问声纹名字时，先想想图里有没有同名无声纹节点，
+   有就优先绑过去（调 enroll_speaker 传已知 user_id，或事后绑定），
+   不要每次都新建一张皮。
+
+### 铁律
+
+- 🚫 **提到人必须先调 `resolve_person` 再办事**，不要跳过查图直接回正文。
+- 🚫 不要编造 display_name（没听清就问，不要猜全名）。
+- 🚫 needs_confirmation 时不要自己选边，必须问用户、等第二轮。"""
 _SESSION_CONTEXT_TEMPLATE = """\
 ## 当前会话上下文
 - 当前对话用户: **{current_user_id}**
@@ -167,6 +196,13 @@ class ButlerPromptBuilder:
             getattr(t, "name", "") == "enroll_speaker" for t in tool_specs
         ):
             parts.append(_VOICEPRINT_ENROLLMENT_GUIDE)
+
+        # 🆕 2026-11-19 (Phase 9 C): 人物节点兜底。
+        # 只在**有 resolve_person 工具可用时**才注入。
+        if tool_specs and any(
+            getattr(t, "name", "") == "resolve_person" for t in tool_specs
+        ):
+            parts.append(_PERSON_GRAPH_GUIDE)
 
         if memory_block:
             parts.append(f"## 相关历史记忆\n\n{memory_block.strip()}")

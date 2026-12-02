@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import UTC, datetime
 from typing import Any
 
@@ -168,6 +169,16 @@ class ButlerServer:
         # 🆕 7.5:AnswerRouter(Proactive 链路用,Reactive 链路不经过)
         # 延迟注入(可选;None → 走老逻辑,广播全部 OutputAdapter)
         self._answer_router: AnswerRouter | None = None
+
+        # 🆕 2026-11-12:是否启用流式播报。
+        #
+        # True  → Reactive(VOICE)路径走 ``astream_tokens`` → 边生成边播。
+        #         收益:首 token(~300ms)就能开始 TTS,不用等整段(~2100ms)。
+        # False → 保持老的"整段算完再播"(默认,保证向后兼容)。
+        #
+        # ⚠️ 流式**不会**让 LLM 并行 —— 还是同一个请求、同一轮对话,
+        #    只是把"等全部 token"换成"边收边用"。
+        self._stream_enabled = False
 
         # 内部状态
         self._started = False
@@ -400,6 +411,42 @@ class ButlerServer:
             note="presence_service is owned by AnswerRouter, server is just observer",
         )
 
+    def enable_streaming(self, enabled: bool = True) -> None:
+        """🆕 2026-11-12:开关流式播报。
+
+        ## 开启后发生什么
+
+        Reactive(VOICE)路径变成:
+            ``Trigger.handle_stream()``
+            → ``orchestrator.astream_tokens()``(token 级流)
+            → 按句切分
+            → ``adapter.push_stream()`` → 边生成边播
+
+        ## 收益
+
+        实测(2026-11-11):LLM 整段返回 ~2100ms,首 token ~300~500ms。
+        流式让**第一句话**能早 ~1.5 秒开始播。
+
+        ## 不会发生什么
+
+        - ❌ **LLM 不会并行** —— 还是同一个请求、同一轮对话、严格串行。
+        - ❌ 上下文不会丢 —— 和普通路径走的是同一个 graph、同一套 checkpointer。
+        - ❌ Proactive 路径不变 —— 管家主动说话仍然整段算完再播。
+
+        ## 回退
+
+        任何一环不支持流式(没有 ``astream_tokens`` / adapter 没有
+        ``push_stream`` / 选路失败)→ 自动回退到普通流程。
+
+        Args:
+            enabled: True=开启,False=关闭。
+        """
+        self._stream_enabled = enabled
+        _logger.info(
+            "butler_server.streaming_toggled",
+            enabled=enabled,
+        )
+
     # ----------------- 内部 -----------------
 
     def _to_base_event(self, sub: ProactiveSubmission) -> BaseEvent:
@@ -468,6 +515,30 @@ class ButlerServer:
                     exc_type=type(exc).__name__,
                 )
                 return  # 限速检查失败 = 丢弃
+
+        # 🆕 2026-11-12:流式路径 —— 必须在 Trigger.handle() **之前**分流。
+        #
+        # ## 为什么要在前面
+        # ``Trigger.handle()`` 会调 ``orchestrator.ainvoke()`` 把答案**整个算完**
+        # 才返回。等到这里再想流式,答案早算完了 → 没有收益。
+        #
+        # ## 怎么回退
+        # ``handle_stream()`` 返回 None(不支持流式 / Proactive 路径 / 出错)
+        # → 继续走下面的普通流程。零破坏。
+        if self._stream_enabled:
+            try:
+                handled = await self._handle_stream(event)
+                if handled:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                _logger.error(
+                    "butler_server.stream_error",
+                    event_id=event.event_id,
+                    error=str(exc),
+                    exc_type=type(exc).__name__,
+                )
+                # 流式失败 → 回退到普通流程(继续往下走)
+
         # 3) Trigger.handle(路由 + 调循环 + 兜底)
         if self._trigger is not None:
             try:
@@ -546,6 +617,115 @@ class ButlerServer:
         )
         await self._dispatch_reply(reply)
 
+    async def _handle_stream(self, event: BaseEvent) -> bool:
+        """🆕 2026-11-12:流式处理一条事件。
+
+        流程:
+            Trigger.handle_stream() → 句子流
+            → AnswerRouter 选设备(select_adapter)
+            → adapter.push_stream(句子流) → 边生成边播
+
+        ## 为什么不先 ``push()`` 再播
+
+        流式的内容是**边生成边播**的,没法先拼一整段。所以:
+        1. 先用 ``select_adapter()`` 选好目标设备(和普通 route 同一套策略链)
+        2. 再把句子流灌进 adapter
+
+        ## 返回值
+
+            True = 已用流式处理完毕(调用方不要再走普通流程)
+            False = 不支持流式 / 没选到设备 → 调用方回退到普通流程
+
+        Args:
+            event: 归一化后的事件。
+
+        Returns:
+            True = 流式处理完成。
+        """
+        trigger = self._trigger
+        if trigger is None:
+            return False
+
+        # 1) 要句子流
+        stream = await trigger.handle_stream(event)
+        if stream is None:
+            return False
+
+        # 2) 选目标设备
+        adapter = None
+        if self._answer_router is not None:
+            selector = getattr(self._answer_router, "select_adapter", None)
+            if selector is None:
+                # router 不支持选路 → 流式不可用
+                # (但句子流已经开了,得消费掉否则 LLM 协程悬挂)
+                await _drain(stream)
+                return False
+            adapter = await selector(event, "", priority=event.priority)
+        else:
+            # 没有 AnswerRouter → 用第一个 OutputAdapter
+            adapter = self._output_adapters[0] if self._output_adapters else None
+
+        if adapter is None:
+            _logger.info(
+                "butler_server.stream.no_target",
+                event_id=event.event_id,
+            )
+            await _drain(stream)
+            return False
+
+        # 3) adapter 要支持 push_stream
+        push_stream = getattr(adapter, "push_stream", None)
+        if push_stream is None:
+            _logger.info(
+                "butler_server.stream.adapter_unsupported",
+                event_id=event.event_id,
+                adapter=type(adapter).__name__,
+            )
+            await _drain(stream)
+            return False
+
+        # 4) 灌进去(播)
+        #
+        # ⚠️ **必须非阻塞**(2026-11-12)
+        #
+        # 这一步跑在 EventBus 的**串行 await** 消费循环里。
+        # 如果这里 await 整条流 → 播完(10~14 秒)才返回 →
+        # **2026-11-11 那个老问题又回来了**:播放期间整个事件总线被卡住,
+        # 用户后续说的话全部积压 → 管家依次回了两条。
+        #
+        # 非阻塞之后:
+        # - 句子流交给 adapter 的后台任务
+        # - 事件循环立刻释放 → 新事件马上能进
+        # - 代次仲裁在 adapter 内部完成,过期内容会被丢弃
+        generation = _event_generation(event)
+        try:
+            # ⚠️ 兼容旧签名:第三方 adapter 的 push_stream 可能没有
+            # ``non_blocking`` 参数 → 探测后再决定怎么调。
+            if _supports_non_blocking(push_stream):
+                await push_stream(stream, generation=generation, non_blocking=True)
+            else:
+                _logger.info(
+                    "butler_server.stream.legacy_signature",
+                    event_id=event.event_id,
+                    adapter=type(adapter).__name__,
+                )
+                await push_stream(stream, generation=generation)
+        except Exception as exc:  # noqa: BLE001
+            _logger.error(
+                "butler_server.stream.push_error",
+                event_id=event.event_id,
+                error=str(exc),
+                exc_type=type(exc).__name__,
+            )
+            return False
+
+        _logger.info(
+            "butler_server.stream.done",
+            event_id=event.event_id,
+            generation=generation,
+        )
+        return True
+
     async def _dispatch_reply(self, reply: ButlerReply) -> None:
         """广播给所有 OutputAdapter,任一失败不影响其他。"""
         if not self._output_adapters:
@@ -602,3 +782,71 @@ __all__ = [
     "ServerConfig",
     "build_default_server",
 ]
+
+
+# ---------------------------------------------------------------------------
+# 模块级辅助函数
+# ---------------------------------------------------------------------------
+
+
+def _event_generation(event: BaseEvent) -> int:
+    """取事件的输入代次号(0 = 无代次)。
+
+    Args:
+        event: 事件。
+
+    Returns:
+        代次号;非语音事件返回 0。
+    """
+    return int(getattr(event, "generation", 0) or 0)
+
+
+async def _drain(stream: object) -> None:
+    """消费掉一个流但不产出任何东西。
+
+    ## 为什么需要
+
+    流式路径放弃时(比如没选到设备),上游的 LLM 流协程还挂着。
+    不消费掉的话那个协程永远不结束 → 资源泄漏 + LLM 请求白花。
+
+    Args:
+        stream: 异步迭代器(或任何有 ``__aiter__`` 的对象)。
+    """
+    aiter_ = getattr(stream, "__aiter__", None)
+    if aiter_ is None:
+        return
+    try:
+        async for _ in aiter_():
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _supports_non_blocking(push_stream: object) -> bool:
+    """判断 ``push_stream`` 是否支持 ``non_blocking`` 参数。
+
+    ## 为什么需要
+
+    第三方 adapter 可能是旧签名(只有 ``generation``)。
+    直接传 ``non_blocking=True`` 会 TypeError → 流式路径整个挂掉。
+    所以先探测再决定怎么调。
+
+    Args:
+        push_stream: adapter 的 ``push_stream`` 可调用对象。
+
+    Returns:
+        True = 支持 ``non_blocking``。
+    """
+    try:
+        signature = inspect.signature(push_stream)
+    except (TypeError, ValueError):
+        # 签名探测不了(C extension / builtin)→ 保守当作不支持
+        return False
+
+    for param in signature.parameters.values():
+        if param.name == "non_blocking":
+            return True
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            # 有 **kwargs → 一定接受
+            return True
+    return False

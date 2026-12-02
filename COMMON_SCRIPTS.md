@@ -218,6 +218,94 @@ python -m smartbutler.scripts.voice_service --no-fake --stale-window-seconds 3
 
 ---
 
+### 1.8 流式播报(LLM → TTS 边生成边播)—— 2026-11-12 已落地
+
+**解决的问题**:管家回复慢。
+
+实测(2026-11-11):LLM 整段返回约 **2100ms**,但**首 token 只要 ~300~500ms**。
+原来"等全部算完再播"= 白等 1.6 秒。
+
+**链路**:
+
+```
+LLM token 流 → SentenceSplitter 切句 → 每句送 EdgeTTS → 立刻播
+```
+
+**⚠️ 不会让 LLM 并行**
+
+还是**同一个请求、同一轮对话、严格串行** —— 只是把"等全部 token 再播"
+换成"边收边用"。**上下文不会丢**(人脑也是串行思考的)。
+
+**为什么必须按句切,不能逐字播**:
+
+EdgeTTS 的 `Communicate(text, voice)` 只接受**完整文本**,不支持增量喂入。
+而且逐字播会让每个字一次 waveOut 启动,听起来一顿一顿。
+
+**开关**:
+
+流式在 `voice_service.py` 里默认**开启**(`server.enable_streaming(True)`)。
+任何一环不支持 → **自动回退**到普通流程(整段算完再播),零破坏。
+
+**回退触发条件**:
+
+| 情况 | 行为 |
+|------|------|
+| Trigger 不是 Reactive(VOICE) | 回退(Proactive 走普通流程) |
+| orchestrator 没有 `astream_tokens` | 回退 |
+| adapter 没有 `push_stream` | 回退 |
+| adapter 是旧签名(无 `non_blocking`) | 回退到阻塞式流式 |
+
+**⚠️ 非阻塞是必须的**
+
+`_handle_stream()` 跑在 EventBus 的**串行 await** 消费循环里。
+如果这里 await 整条流 → 播完(10~14 秒)才返回 →
+**2026-11-11 那个老问题又回来了**(播放期间事件总线被卡住,
+后续事件全积压 → 管家依次回了两条)。
+
+所以 `push_stream(..., non_blocking=True)` → 句子流交给 adapter 的后台任务,
+事件循环立刻释放。
+
+**日志**:
+
+```
+TTSOutputAdapter 流式播报完成 generation=42 spoken_sentences=3
+TTSOutputAdapter 流式播报因代次过期中止 generation=42 spoken_sentences=1
+```
+
+**打断行为**:
+
+流式播报期间用户插嘴 → `player.interrupt()` 打断当前句 →
+下一句开头的代次检查发现过期 → **立刻停,不再往下播**。
+
+**⚙️ 调参(分句阈值)**:
+
+分句的两个参数直接决定"听起来顿不顿"和"第一句等多久",
+**已做成配置,写在 `.env`**(改完重启 `voice_service` 生效):
+
+```dotenv
+# 弱标点(逗号/顿号/分号)处切句的最小字符数
+SMARTBUTLER_VOICE_STREAM_MIN_CHARS=12
+# 强制切句的最大字符数(防止一大段迟迟不播)
+SMARTBUTLER_VOICE_STREAM_MAX_CHARS=60
+```
+
+| 现象 | 调法 |
+|------|------|
+| 句子被切太碎,听起来一顿一顿 | 调大 `STREAM_MIN_CHARS`(如 18~25) |
+| 第一句等太久才出声 | 调小 `STREAM_MIN_CHARS`(如 8~10) |
+| 长回答(List)迟迟不播 | 调小 `STREAM_MAX_CHARS`(如 40) |
+| 长回答被念得断断续续 | 调大 `STREAM_MAX_CHARS`(如 80) |
+
+⚠️ `STREAM_MAX_CHARS` 必须 > `STREAM_MIN_CHARS`(写反了会自动兜底成 `min+1`)。
+
+**相关测试**:
+
+```powershell
+python -m pytest tests/unit/voice/test_streaming_speech.py tests/unit/server/test_streaming_route.py tests/unit/thinking/test_astream_tokens.py -q
+```
+
+---
+
 ## 2. memory_cli — 翻库 / 检索(只读)
 
 **入口**:`python -m smartbutler.scripts.memory_cli <cmd>`

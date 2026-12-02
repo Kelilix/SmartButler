@@ -37,7 +37,7 @@ from smartbutler.emotion.memory.consolidation import Consolidator
 from smartbutler.emotion.memory.facade import MemoryFacade
 from smartbutler.emotion.memory.forgetting import ForgettingService
 from smartbutler.emotion.memory.graph.paths import resolve_graph_db_path
-from smartbutler.emotion.memory.hooks import MemoryHooks
+from smartbutler.emotion.memory.hooks import MemoryEventType, MemoryHooks
 from smartbutler.emotion.memory.long_term import create_long_term_store
 from smartbutler.emotion.memory.retrieval import MemoryRetriever
 from smartbutler.emotion.memory.short_term import ShortTermMemory
@@ -234,6 +234,7 @@ async def build_memory_system(
         ),
         paused_max_staleness=int(getattr(settings, "paused_max_staleness", 5)),
         judge_window_size=int(getattr(settings, "judge_window_size", 2)),
+        on_task_closed=_make_task_closed_emitter(hooks),
     )
 
     # ---- 自动抽取 hook(短期 → 长期 fact)----
@@ -477,6 +478,39 @@ def _unregister_graph_tool() -> None:
         logger.info("memory_system.graph_tool_unregistered")
     except Exception as e:  # noqa: BLE001
         logger.debug("memory_system.graph_tool_unregister_skipped err=%s", e)
+
+
+def _make_task_closed_emitter(hooks: MemoryHooks) -> Any:
+    """TaskScheduler.on_task_closed 回调：把完成信号转成 ON_TASK_COMPLETE。
+
+    为什么需要这根线：TaskScheduler 只认识 on_task_closed 回调，
+    而 auto_extract / graph_extract 只认 MemoryHooks.ON_TASK_COMPLETE。
+    之前 wiring 建 scheduler 时没传 on_task_closed，
+    task 完成了图和 fact 都收不到通知（graph.db 一直是空的）。
+    """
+
+    def _emit(
+        *,
+        task_id: str,
+        category: str,
+        content: str,
+        status: str,
+        thread_id: str = "",
+        **kwargs: Any,
+    ) -> None:
+        try:
+            hooks.trigger(
+                MemoryEventType.ON_TASK_COMPLETE,
+                task_id=task_id,
+                category=category,
+                content=content,
+                status=status,
+                thread_id=thread_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("memory_system.task_closed_emit_failed task_id=%s err=%s", task_id, e)
+
+    return _emit
 
 
 def _build_embedder(warnings: list[str]) -> Any:

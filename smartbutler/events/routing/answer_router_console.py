@@ -124,6 +124,89 @@ class StrategyChainAnswerRouter(AnswerRouter):
         # NORMAL:走策略链
         return await self._route_via_chain(event, answer, effective_priority)
 
+    async def select_adapter(
+        self,
+        event: BaseEvent,
+        answer: str,
+        *,
+        priority: EventPriority | None = None,
+    ) -> OutputAdapter | None:
+        """🆕 2026-11-12:只选路,不推送(给流式播报用)。
+
+        流式播报的内容是**边生成边播**的,没法先拼一整段再 ``push()``。
+        所以拆成两步:
+            1. ``select_adapter()`` —— 先按策略链选出目标设备
+            2. ``adapter.push_stream(句子流)`` —— 再把句子流灌进去
+
+        ## 与 ``route()`` 的语义一致性
+
+        用的是**同一套策略链和同一套异常处理**,所以选出来的设备
+        和 ``route()`` 会选的一致(同样的 DND 拒绝、同样的 fallback)。
+
+        Args:
+            event: 原始事件(取 device_id / priority)。
+            answer: 答案预览(策略可能用得到,比如 PresenceStrategy 之外的自定义策略)。
+            priority: 优先级;None=用 event 自带。
+
+        Returns:
+            目标 adapter;None = 静默(不该播)。
+        """
+        effective_priority = priority or event.priority
+
+        if effective_priority == EventPriority.SILENT:
+            _logger.debug(
+                "answer_router.select.silent",
+                event_id=event.event_id,
+                topic=event.topic,
+            )
+            return None
+
+        ctx = RoutingContext(
+            event=event,
+            answer=answer,
+            priority=effective_priority,
+            nearest_visual_device_id=None,
+        )
+
+        for idx, strategy in enumerate(self._strategies):
+            try:
+                adapter = await strategy.select(ctx, self._registry)
+            except RoutingReject as reject:
+                _logger.info(
+                    "answer_router.select.rejected_by_strategy",
+                    event_id=event.event_id,
+                    strategy=strategy.name,
+                    reason=str(reject),
+                )
+                return None
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "answer_router.select.strategy_error",
+                    event_id=event.event_id,
+                    strategy=strategy.name,
+                    error=str(exc),
+                )
+                continue
+
+            if adapter is None:
+                continue
+
+            _logger.info(
+                "answer_router.selected",
+                event_id=event.event_id,
+                strategy=strategy.name,
+                device_id=self._registry._device_id(adapter),
+                is_fallback=idx > 0,
+            )
+            return adapter
+
+        _logger.warning(
+            "answer_router.select.all_strategies_failed",
+            event_id=event.event_id,
+            chain=[s.name for s in self._strategies],
+        )
+        return None
+
     async def _route_via_chain(
         self,
         event: BaseEvent,

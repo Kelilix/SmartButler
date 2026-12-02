@@ -245,9 +245,23 @@ async def test_distinguish_increments_suffix(binder: VoiceBinding, store: GraphS
 
 
 @pytest.mark.asyncio
-async def test_bind_with_confirm_false_creates_distinct(binder: VoiceBinding, store: GraphStore):
-    """不允许询问(用户不在)→ 直接建区分节点。"""
+async def test_bind_with_confirm_false_claims_unbound(binder: VoiceBinding, store: GraphStore):
+    """🆕 Phase 9 C:采集完成路径 → 优先认领无声纹同名节点。"""
     _seed_person(store, "person:a", "张伟")
+    outcome = await binder.bind(
+        user_id="spk_x", display_name="张伟", confirm=False
+    )
+    assert outcome.status == "bound"
+    assert outcome.node_id == "person:a"
+    assert store.get_node("person:a").user_id == "spk_x"
+
+
+@pytest.mark.asyncio
+async def test_bind_with_confirm_false_creates_distinct_when_all_bound(
+    binder: VoiceBinding, store: GraphStore
+):
+    """无可认领(同名都已绑声纹)→ 建区分节点。"""
+    _seed_person(store, "person:a", "张伟", user_id="spk_old", voice_bound=True)
     outcome = await binder.bind(
         user_id="spk_x", display_name="张伟", confirm=False
     )
@@ -292,14 +306,31 @@ async def test_voice_service_bind_creates_node(store: GraphStore):
 
 
 @pytest.mark.asyncio
-async def test_voice_service_bind_with_same_name_creates_distinct(store: GraphStore):
-    """⚠️ 采集完成时用户不在 → 不询问,建区分节点。
+async def test_voice_service_bind_with_same_name_claims_unbound(store: GraphStore):
+    """🆕 Phase 9 C:采集完成时用户不在 → 认领无声纹同名节点。
 
-    同名消歧留给对话中的 `resolve_person`(那时用户在场)。
+    同名但都已绑声纹时才建区分(留给对话中的 `resolve_person` 问用户)。
     """
     from smartbutler.scripts.voice_service import _bind_voice_to_graph
 
     _seed_person(store, "person:a", "张伟", summary="张伟是我的同事")
+    binder = VoiceBinding(store=store, resolver=PersonResolver(store=store))
+    await _bind_voice_to_graph(binder, user_id="spk_x", display_name="张伟")
+
+    # 认领了原节点(保住已有边,不另起一张皮)
+    bound = store.find_node_by_user_id("spk_x")
+    assert bound is not None
+    assert bound.node_id == "person:a"
+    assert "同事" in bound.summary
+
+
+@pytest.mark.asyncio
+async def test_voice_service_bind_with_same_name_all_bound_creates_distinct(store: GraphStore):
+    """同名节点都已绑声纹 → 建区分节点。"""
+    from smartbutler.scripts.voice_service import _bind_voice_to_graph
+
+    _seed_person(store, "person:a", "张伟", summary="张伟是我的同事",
+                 user_id="spk_old", voice_bound=True)
     binder = VoiceBinding(store=store, resolver=PersonResolver(store=store))
     await _bind_voice_to_graph(binder, user_id="spk_x", display_name="张伟")
 
@@ -308,7 +339,7 @@ async def test_voice_service_bind_with_same_name_creates_distinct(store: GraphSt
     assert bound is not None
     assert bound.node_id != "person:a"
     # 原节点没被动
-    assert store.get_node("person:a").user_id is None
+    assert store.get_node("person:a").user_id == "spk_old"
 
 
 @pytest.mark.asyncio

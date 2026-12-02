@@ -284,7 +284,20 @@ class VoiceAdapter:
 
         try:
             while self._running:
-                await self._idle_loop()
+                try:
+                    await self._idle_loop()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # 🆕 2026-11-12:单轮异常不能杀死整个监听循环。
+                    # 之前 VAD 加载失败抛 VADError 直接穿透到 run(),
+                    # voice_task 崩掉后用户再说话永远没反应，只能重启。
+                    # 现在打日志 + 短暂退避后继续下一轮。
+                    logger.exception("VoiceAdapter idle loop 出错,0.5s 后继续监听")
+                    try:
+                        await asyncio.sleep(0.5)
+                    except asyncio.CancelledError:
+                        raise
         except asyncio.CancelledError:
             logger.info("VoiceAdapter run loop cancelled")
         finally:

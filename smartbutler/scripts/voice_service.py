@@ -113,6 +113,8 @@ class VoiceServiceConfig:
     vad_threshold: float = 0.02
     #: 🆕 2026-11-10:L1/L2 代次过期宽松窗口(秒)。0=严格模式。
     stale_window_seconds: float = 0.0
+    #: 🆕 2026-11-19:播放锁等待超时(秒)。兜底用,正常走抢占不会等到它。
+    play_lock_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         """从 .env / 环境变量读取默认值(只在 dataclass 默认值时生效)。
@@ -127,6 +129,7 @@ class VoiceServiceConfig:
         _default_silence = 1500
         _default_max_segment = 30000
         _default_stale_window = 0.0
+        _default_play_lock_timeout = 30.0
         if self.vad_threshold == _default_vad:
             self.vad_threshold = settings.vad_threshold
         if self.silence_timeout_ms == _default_silence:
@@ -135,6 +138,8 @@ class VoiceServiceConfig:
             self.max_segment_duration_ms = settings.max_segment_duration_ms
         if self.stale_window_seconds == _default_stale_window:
             self.stale_window_seconds = settings.stale_window_seconds
+        if self.play_lock_timeout_seconds == _default_play_lock_timeout:
+            self.play_lock_timeout_seconds = settings.play_lock_timeout_seconds
 
 
 async def create_voice_service(config: VoiceServiceConfig):
@@ -372,6 +377,8 @@ async def create_voice_service(config: VoiceServiceConfig):
         # 非阻塞后:播放跑在后台,事件处理不再被卡住。
         # 代次仲裁保证只有最新的会被播出。
         blocking=False,
+        # 🆕 2026-11-19:播放锁超时兜底走配置(默认 30s,正常走抢占不会等到它)。
+        play_lock_timeout=config.play_lock_timeout_seconds,
     )
 
     # 7. 创建 DeviceRegistry + AnswerRouter
@@ -445,6 +452,20 @@ async def create_voice_service(config: VoiceServiceConfig):
     )
     server.set_answer_router(answer_router)
 
+    # 🆕 2026-11-12:开启流式播报。
+    #
+    # ## 收益
+    # 实测(2026-11-11):LLM 整段返回 ~2100ms,首 token ~300~500ms。
+    # 流式让第一句话能早 ~1.5 秒开始播。
+    #
+    # ## 不会让 LLM 并行
+    # 还是同一个请求、同一轮对话、严格串行 —— 只是把
+    # "等全部 token 再播"换成"边收边用"。上下文不会丢。
+    #
+    # ## 回退
+    # 任何一环不支持流式 → 自动回退到普通流程。
+    server.enable_streaming(True)
+
     return voice_adapter, server, event_bus, speaker_registry
 
 
@@ -456,11 +477,9 @@ async def _bind_voice_to_graph(
 ) -> None:
     """🆕 Phase 9: 声纹注册成功后绑定到记忆图节点。
 
-    ⚠️ **只做安全路径**:
-    - 图里**没有**同名节点 → 直接建声纹锚定节点(``person:<user_id>``)
-    - 图里**有**同名节点 → **跳过**。采集完成时用户不在对话里,
-      没法问"是不是这个人";留给对话中的 ``resolve_person`` tool
-      走两步确认流程(那里用户在场)。
+    🆕 Phase 9 C: 优先认领同名无声纹节点(对话里先建的"妈妈"等名字锚点),
+    保住已有边;只有同名都已绑声纹时才建区分节点。
+    对话中的同名消歧仍走 ``resolve_person`` tool(那里用户在场可问)。
 
     失败只记日志 —— 图是增强层,不该让声纹注册流程失败。
 
@@ -900,6 +919,15 @@ def main():
         help="音频输入设备 ID(默认=系统默认。用 --list-devices 查看可用设备)",
     )
     parser.add_argument(
+        "--play-lock-timeout-seconds",
+        type=float,
+        default=None,
+        help=(
+            "播放锁等待超时(秒)。默认从 .env SMARTBUTLER_VOICE_PLAY_LOCK_TIMEOUT_SECONDS 读取(30)。"
+            "正常走抢占不会等到它,只是 player 卡死时的兜底。"
+        ),
+    )
+    parser.add_argument(
         "--list-devices",
         action="store_true",
         help="列出所有音频输入/输出设备后退出",
@@ -932,6 +960,8 @@ def main():
         config.max_segment_duration_ms = args.max_segment_ms  # type: ignore[attr-defined]
     if args.stale_window_seconds is not None:
         config.stale_window_seconds = args.stale_window_seconds  # type: ignore[attr-defined]
+    if args.play_lock_timeout_seconds is not None:
+        config.play_lock_timeout_seconds = args.play_lock_timeout_seconds  # type: ignore[attr-defined]
 
     config.mic_device = args.device  # type: ignore[attr-defined]
 
@@ -955,6 +985,10 @@ def main():
             if config.stale_window_seconds <= 0
             else f"{config.stale_window_seconds:.1f}s 宽松模式"
         ),
+    )
+    logger.info(
+        "  Play lock timeout: %.1fs (env=SMARTBUTLER_VOICE_PLAY_LOCK_TIMEOUT_SECONDS)",
+        config.play_lock_timeout_seconds,
     )
 
     # 🆕 2026-11-11:延迟提示。

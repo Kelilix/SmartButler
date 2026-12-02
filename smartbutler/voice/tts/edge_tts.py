@@ -44,9 +44,12 @@ class EdgeTTSImpl(BaseTTS):
         """Edge TTS 文本转语音流。
 
         Yields:
-            bytes: mp3 音频分片。
+            bytes: mp3 音频分片.
         """
+        import asyncio
+
         import edge_tts
+        from edge_tts.exceptions import NoAudioReceived
 
         voice = voice or self._default_voice
 
@@ -55,7 +58,13 @@ class EdgeTTSImpl(BaseTTS):
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     yield chunk["data"]
-        except edge_tts.NoAudioReceived:
+        except (asyncio.CancelledError, GeneratorExit):
+            # ⚠️ 2026-11-12:打断/任务取消时协程会被 athrow(GeneratorExit)。
+            # 必须原样抛出,不能包成 TTSError —— 否则上层分不清
+            # "正常打断"和"真的失败",还会触发
+            # `except edge_tts.NoAudioReceived` 的属性求值(旧 bug)。
+            raise
+        except NoAudioReceived:
             raise TTSError("No audio received from Edge TTS") from None
         except Exception as e:
             raise TTSError(f"Edge TTS failed: {e}") from e

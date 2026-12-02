@@ -33,12 +33,13 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import defaultdict, deque
+from collections.abc import AsyncIterator
 from typing import Any
 
 from smartbutler.events.core.event import BaseEvent
 from smartbutler.events.core.trigger import EventTrigger
-from smartbutler.thinking.proactive.triggers import route as route_loop
 from smartbutler.thinking.proactive.decision import ProactiveResult
+from smartbutler.thinking.proactive.triggers import route as route_loop
 from smartbutler.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -176,6 +177,64 @@ class DefaultEventTrigger(EventTrigger):
             )
             # 兜底:返 fallback 文本(不抛)
             return f"[error] 管家暂时无法处理该事件(topic={event.topic})"
+
+    async def handle_stream(self, event: BaseEvent) -> AsyncIterator[str] | None:
+        """🆕 2026-11-12:Reactive 路径的流式处理。
+
+        ## 只对 Reactive(VOICE 源)生效
+
+        Proactive 路径(DEVICE/TIMER/WEBHOOK)不适合流式:
+        它的内容可能来自记忆/定时任务,不是实时对话,
+        流式播报反而会让"管家主动说话"显得奇怪。
+
+        所以 Proactive → 返回 None → 调用方回退到普通 handle()。
+
+        ## 为什么 Reactive 适合流式
+
+        用户语音提问 → LLM 逐 token 生成 → 边生成边播。
+        实测首 token 只要 ~300~500ms,而整段要 ~2100ms。
+
+        Args:
+            event: 归一化后的事件。
+
+        Returns:
+            句子流迭代器;None = 不支持流式(Proactive / 出错)。
+        """
+        try:
+            loop_type = route_loop(event)
+            if loop_type.value != "reactive":
+                # Proactive 路径 → 不走流式
+                return None
+
+            self.stats["reactive_called"] += 1
+            user_input = event.to_user_input()
+            if not user_input or not user_input.strip():
+                self.stats["silent"] += 1
+                return None
+
+            # orchestrator 没有 astream_tokens → 不支持流式
+            orchestrator = self._orchestrator
+            if not hasattr(orchestrator, "astream_tokens"):
+                return None
+
+            from smartbutler.voice.adapter.sentence_splitter import split_sentences
+
+            token_stream = orchestrator.astream_tokens(
+                user_input,
+                user_id=event.user_id,
+                parent_agent=event.parent_agent_tag,
+                speakers=list(event.speakers) if event.speakers else None,
+            )
+            return split_sentences(token_stream)
+        except Exception as exc:  # noqa: BLE001
+            self.stats["errors"] += 1
+            logger.error(
+                "event_trigger.handle_stream_error event_id=%s topic=%s "
+                "error=%s exc_type=%s",
+                event.event_id, event.topic, str(exc), type(exc).__name__,
+            )
+            # 出错 → 返回 None,调用方回退到普通 handle()
+            return None
 
     def reset(self) -> None:
         """清空限速表(单测 / 运维用)。"""

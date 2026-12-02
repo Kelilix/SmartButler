@@ -688,6 +688,127 @@ class ButlerOrchestrator:
             if messages:
                 yield messages[-1]
 
+    async def astream_tokens(
+        self,
+        user_input: str,
+        *,
+        user_id: str = "user",
+        session_id: str = "default",
+        parent_agent: str = "user",
+        spoken_at: datetime | None = None,
+        speakers: list[Any] | None = None,
+    ) -> AsyncIterator[str]:
+        """🆕 2026-11-12:token 级流式 —— 边生成边吐文本。
+
+        ## 与 ``astream()`` 的区别
+
+        - ``astream()``:``stream_mode="values"`` → 每次 yield 整个 state 的最后一条消息。
+          也就是"**整轮回答算完了**"才 yield 一次。**没有流式收益**。
+        - ``astream_tokens()``:``stream_mode="messages"`` → 每次 yield LLM 的
+          **token 碎片**。首 token 到达即可开始 TTS。
+
+        ## 为什么这对语音延迟很关键
+
+        实测(2026-11-11):LLM 首轮从请求到完整返回约 2100ms。
+        其中**首 token 到达只需 ~300~500ms** —— 剩下 1600ms 是在等
+        剩余 token。
+
+        流式把这 1600ms 变成"边等边播":第一句话说完就立刻合成音频,
+        用户不用等整段回答生成完。
+
+        ## tool 循环的处理
+
+        ``stream_mode="messages"`` 会把 **ToolMessage** 也吐出来。
+        那些是工具返回值,不是给用户听的 → 必须过滤掉,
+        否则会把 ``get_current_time`` 的原始返回值念出来。
+
+        只有 **AIMessage 的 content** 才是要播的文本。
+
+        Yields:
+            LLM 生成的文本碎片(可能是半个字)。
+        """
+        if not user_input or not user_input.strip():
+            return
+
+        # 🆕 2026-11-12:记忆准备逻辑与 ainvoke/astream 完全一致。
+        if self._memory_facade is not None:
+            try:
+                from smartbutler.emotion.memory.facade import MemoryContext
+
+                ctx = MemoryContext(
+                    user_id=user_id,
+                    source=user_id or "",
+                    session_id=session_id,
+                )
+                self._current_memory_block = await self._memory_facade.format_for_prompt(
+                    query=user_input.strip(), ctx=ctx, k=5, max_chars=2000,
+                )
+                _logger.info(
+                    "orchestrator.astream_tokens memory_block_ready",
+                    length=len(self._current_memory_block),
+                )
+                self._compiled = None
+            except Exception as e:  # noqa: BLE001
+                _logger.exception("orchestrator.astream_tokens memory_block_failed", error=str(e))
+                self._current_memory_block = ""
+
+        self._current_user_id = user_id
+
+        compiled = await self._ensure_graph_async()
+        effective_spoken_at = spoken_at or datetime.now(UTC)
+        speakers_dicts: list[dict[str, Any]] | None = None
+        if speakers:
+            speakers_dicts = [
+                sp.model_dump() if hasattr(sp, "model_dump") else dict(sp)
+                for sp in speakers
+            ]
+        human_kwargs_a: dict[str, Any] = {
+            "user_id": user_id,
+            "spoken_at": effective_spoken_at.isoformat(),
+        }
+        if speakers_dicts is not None:
+            human_kwargs_a["speakers"] = speakers_dicts
+        current_user_name = self._resolve_user_name(speakers)
+        initial_state: ButlerState = {
+            "messages": [HumanMessage(content=user_input.strip(), additional_kwargs=human_kwargs_a)],
+            "user_id": user_id,
+            "session_id": session_id,
+            "parent_agent": parent_agent,
+            "skill_prompt_snippets": list(self._skill_prompt_snippets),
+            "iteration_count": 0,
+            "max_iterations": DEFAULT_MAX_ITERATIONS,
+            "current_user_id": user_id,
+            "current_user_name": current_user_name,
+        }
+        config: dict[str, Any] = {"configurable": {"thread_id": session_id}}
+
+        async for event in compiled.astream(
+            initial_state, config=config, stream_mode="messages"
+        ):
+            # event 形如 (message_chunk, metadata)
+            if isinstance(event, tuple) and len(event) == 2:
+                message = event[0]
+            else:
+                message = event
+
+            # ⚠️ 只取 AIMessage 的 content。
+            # ToolMessage(工具返回值)不能念出来。
+            if not isinstance(message, AIMessage):
+                continue
+
+            content = message.content
+            if isinstance(content, str) and content:
+                yield content
+            elif isinstance(content, list):
+                # 多模态 content:取其中的 text 块
+                for block in content:
+                    if isinstance(block, str):
+                        yield block
+                    elif isinstance(block, dict) and block.get("type") == "text":
+                        text = block.get("text")
+                        if isinstance(text, str) and text:
+                            yield text
+
     # ---------- Phase 5+ : Proactive 主动循环入口 ----------
 
     async def proactive_tick(
