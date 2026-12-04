@@ -143,6 +143,7 @@ async def build_memory_system(
     llm: Any | None = None,
     data_dir: Path | None = None,
     name_resolver: Any | None = None,
+    speaker_registry: Any | None = None,
     qdrant_path: Path | None = None,
     qdrant_url: str | None = None,
     qdrant_collection: str = "smartbutler_memory",
@@ -159,6 +160,19 @@ async def build_memory_system(
             里面放 ``task_index.db`` / ``short_term.db``。
         name_resolver: 可选 ``fn(user_id) -> display_name``,用于把召回渲染
             里的 ``speaker_a3f2b1c`` 换成"高天禹"。
+        speaker_registry: 可选 ``SpeakerRegistry`` 实例(声纹档案库)。
+
+            ⚠️ **2026-12-03 接通(重要)**:这个参数决定
+            ``PersonResolver`` 的**路径 A(声纹档案命中)**能不能用。
+
+            不传 → 路径 A 直接跳过,后果是:
+            对话里提到"张伟",即使张伟**已经录了声纹**(图里有
+            ``person:spk_xxx`` 节点),也解析不到那个节点 —— 只会按名字
+            新建一个 ``person:name:<hash("张伟")>`` 节点,和真身分裂成
+            两个张伟(边也不连在一起)。
+
+            传了 → 路径 A 生效:人名 → 声纹档案 → ``person:<user_id>``,
+            复用已有节点,保住它的边和别名。
         qdrant_path: Qdrant 本地存储路径(默认 ``PROJECT_ROOT/data/qdrant``)。
             **本地嵌入式 Qdrant 不支持多进程并发访问** —— 测试里必须传
             各自的 tmp_path,否则会报 "already accessed by another instance"。
@@ -289,10 +303,28 @@ async def build_memory_system(
             )
 
             graph_store = GraphStore(graph_db_path)
-            graph_resolver = PersonResolver(store=graph_store)
+            # 🆕 2026-12-03:接上声纹档案库 —— 激活 PersonResolver 的
+            # **路径 A(声纹档案命中)**。
+            #
+            # 不接的话:对话里提到"张伟",即使张伟已经录了声纹
+            # (图里有 person:spk_xxx),也解析不到那个节点 ——
+            # 只会按名字新建 person:name:<hash("张伟")>,和真身分裂成
+            # 两个张伟,边也不连在一起。
+            #
+            # 接上之后:人名 → 声纹档案 → person:<user_id>,复用已有节点。
+            graph_resolver = PersonResolver(
+                store=graph_store,
+                registry=speaker_registry,
+            )
             graph_contradiction = ContradictionResolver(
                 store=graph_store,
                 llm=llm,
+                # 🆕 必须传 embedder —— 没有它,慢路径(语义判重)整个跳过,
+                # 只剩"fact 句完全相同"的快路径。后果是同一条关系换个说法
+                # 就会多出一条边:
+                #   "我妈妈叫王秀英" vs "王秀英是我妈,这个我之前说过了"
+                # → 两条 IS_MOTHER_OF 边并存,召回时两条都出来。
+                embedder=embedder,
                 dedupe_threshold=float(
                     getattr(settings, "graph_dedupe_threshold", 0.85)
                 ),

@@ -264,6 +264,90 @@ def test_invalidate_edge_keeps_history(store: GraphStore):
     assert len(store.find_edges_by_pair("person:a", "person:b", only_active=False)) == 1
 
 
+def test_upsert_edge_revives_invalidated_edge(store: GraphStore):
+    """🆕 2026-12-03:已失效的边被新 fact 覆盖时**复活**。
+
+    ⚠️ 这是修 bug 的回归测试。
+
+    背景:``edge_id`` 只由「端点 + 谓词」决定,所以**同谓词的矛盾
+    关系会撞到同一行**。矛盾消解的流程是
+
+        1. ``invalidate_edge(old)`` → 老边打上 ``invalid_at``
+        2. ``upsert_edge(new)``     → 新边 edge_id 与老边**相同**
+
+    第 2 步发现行已存在 → 修复前只追加了 task_ids → 结果是
+    **关系既被标记失效、又带着新 fact,永远活不过来**。
+
+    期望:新 fact 落到同一行时,把 ``invalid_at`` 清掉 —— 关系复活。
+    """
+    store.upsert_node(_node("person:a", "A"))
+    store.upsert_node(_node("person:b", "B"))
+    e = _edge("person:a", "person:b", "IS_COLLEAGUE_OF", "赵敏是我的同事")
+    store.upsert_edge(e)
+
+    # 矛盾消解:老边失效
+    store.invalidate_edge(
+        e.edge_id, invalid_at="2026-11-09", expired_at="2026-11-09T10:00:00+00:00"
+    )
+    assert store.get_edge(e.edge_id).is_active is False
+
+    # 新事实命中同一行(edge_id 相同,因为端点+谓词没变)
+    e2 = _edge(
+        "person:a",
+        "person:b",
+        "IS_COLLEAGUE_OF",
+        "赵敏已经离职了,不再是同事",
+    )
+    assert e2.edge_id == e.edge_id, "前提变了:新旧 edge_id 应该相同"
+    assert store.upsert_edge(e2) is False  # 同一行,不是新增
+
+    revived = store.get_edge(e.edge_id)
+    assert revived.is_active is True, "边没复活 —— 关系永远活不过来"
+    assert revived.invalid_at is None
+    assert revived.fact == "赵敏已经离职了,不再是同事"
+
+
+def test_upsert_edge_revives_even_when_fact_not_longer(store: GraphStore):
+    """🆕 2026-12-03:fact 没变长时**也要复活**。
+
+    场景:用户先说"赵敏是我同事"(关系建立),后说"赵敏不是我同事了"
+    (同样的长度)。矛盾消解把边标记失效后,新 fact 不比旧 fact 长
+    → 修复前的分支不会走到复活逻辑 → 关系卡在失效状态。
+    """
+    store.upsert_node(_node("person:a", "A"))
+    store.upsert_node(_node("person:b", "B"))
+    e = _edge("person:a", "person:b", "IS_COLLEAGUE_OF", "赵敏是我同事")
+    store.upsert_edge(e)
+    store.invalidate_edge(
+        e.edge_id, invalid_at="2026-11-09", expired_at="2026-11-09T10:00:00+00:00"
+    )
+
+    # 新 fact **不比**旧 fact 长("赵敏不是我同事了" 9 字 vs "赵敏是我同事" 6 字)
+    e2 = _edge("person:a", "person:b", "IS_COLLEAGUE_OF", "赵敏不是我同事了")
+    assert len(e2.fact) >= len(e.fact)
+    store.upsert_edge(e2)
+
+    revived = store.get_edge(e.edge_id)
+    assert revived.is_active is True, "fact 变长/不变长 两种情况都得复活"
+
+
+def test_upsert_edge_does_not_revive_when_new_fact_shorter_and_active(
+    store: GraphStore,
+):
+    """回归:普通情况(边还活跃)下,fact 没变长 → 不动 fact。"""
+    store.upsert_node(_node("person:a", "A"))
+    store.upsert_node(_node("person:b", "B"))
+    e = _edge("person:a", "person:b", "KNOWS", "A认识B很久了")
+    store.upsert_edge(e)
+
+    e2 = _edge("person:a", "person:b", "KNOWS", "认识")
+    store.upsert_edge(e2)
+
+    fetched = store.get_edge(e.edge_id)
+    assert fetched.fact == "A认识B很久了", "活跃边不该被更短的 fact 覆盖"
+    assert fetched.is_active is True
+
+
 def test_neighbors_depth_1_and_2(store: GraphStore):
     """递归 CTE:N 跳邻居查询。"""
     for nid in ("a", "b", "c"):
@@ -330,6 +414,30 @@ def test_stats(store: GraphStore):
     assert s["voice_bound_nodes"] == 1
 
 
+def test_list_edges_returns_all_and_active_only(store: GraphStore):
+    """🆕 ``list_edges`` —— 列出全部边 / 只列活跃边。
+
+    ⚠️ 边是**有向**的,断言方向要看 ``source_id`` / ``target_id``。
+    """
+    store.upsert_node(_node("person:a", "A"))
+    store.upsert_node(_node("person:b", "B"))
+    store.upsert_node(_node("person:c", "C"))
+
+    e1 = _edge("person:a", "person:b", "KNOWS", "A认识B")
+    e2 = _edge("person:a", "person:c", "IS_FRIEND_OF", "A和C是朋友")
+    store.upsert_edge(e1)
+    store.upsert_edge(e2)
+    store.invalidate_edge(
+        e2.edge_id, invalid_at="2026-12-01", expired_at="2026-12-01T00:00:00+00:00"
+    )
+
+    all_edges = store.list_edges()
+    assert len(all_edges) == 2
+    active = store.list_edges(only_active=True)
+    assert len(active) == 1
+    assert active[0].edge_id == e1.edge_id
+
+
 # ---------------------------------------------------------------------------
 # 模型工具
 # ---------------------------------------------------------------------------
@@ -352,12 +460,21 @@ def test_make_node_ids_are_stable():
 
 
 def test_make_edge_id_is_stable_and_sensitive():
-    """边 id 幂等基石:同参数同 id,不同 fact 不同 id。"""
+    """边 id 幂等基石:同端点同谓词 → 同 id(不管 fact 怎么说)。
+
+    ⚠️ **2026-12-02 语义变更**:边 id 原来还把 fact 算进哈希,导致
+    同一条关系换个说法就多出一条边("我妈妈叫王秀英" vs "王秀英是我妈")。
+    现在边的身份 = 「谁 --什么关系--> 谁」,fact 只是证据句。
+    """
     a = make_edge_id("person:a", "KNOWS", "person:b", "A认识B")
     b = make_edge_id("person:a", "KNOWS", "person:b", "A认识B")
+    # 不同 fact → 同一个 id(同一条关系,换个说法)
     c = make_edge_id("person:a", "KNOWS", "person:b", "A认识C")
     assert a == b
-    assert a != c
+    assert a == c
+    # 不同谓词 / 不同端点 → 不同 id
+    assert a != make_edge_id("person:a", "IS_FRIEND_OF", "person:b")
+    assert a != make_edge_id("person:a", "KNOWS", "person:c")
 
 
 # ---------------------------------------------------------------------------

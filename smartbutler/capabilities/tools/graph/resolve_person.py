@@ -104,7 +104,8 @@ def clear_graph_dependencies() -> None:
         "场景:用户提到某个人(如'我妈''我同事李雷'),"
         "当需要建立人际关系、或系统不知道这个人是谁时调用。\n"
         "参数:\n"
-        "  display_name      —— 对方的名字(必填)\n"
+        "  display_name      —— 对方的名字(必填)。⚠️ **必须是另一个人**——"
+        "不能传'我'/'本人'这类自称(说话人自己的关系不需要登记)\n"
         "  relation_type     —— 关系类型(必填),如 IS_MOTHER_OF / IS_FRIEND_OF / "
         "WORKS_WITH / IS_FATHER_OF / IS_COLLEAGUE_OF / KNOWS\n"
         "  speaker           —— 说话人的 user_id(从上下文取,必填)\n"
@@ -155,7 +156,34 @@ async def resolve_person(
     if not speaker:
         return {"status": "error", "message": "speaker 不能为空"}
 
+    # ⚠️ **不能拿"自己"当对方** —— display_name 必须是**另一个人**。
+    #
+    # 🆕 2026-12-04 探针实测:LLM 会把 speaker 自己的名字/自称传进来
+    # (``display_name="我"``)。后果是:
+    #   - 建出 ``person:<speaker>`` 节点并给它写上**别人的关系**
+    #   - 甚至覆盖掉说话人节点的真实名字(方案 A 刚换上的显示名
+    #     被"我"顶掉)→ 图里说话人节点又叫回"我"
+    #   - fact 变成"我是我认识的"这种废话
+    #
+    # 所以这里直接拒绝 —— 说话人自己的关系由 LLM 抽图那条通路负责。
+    if _is_self_reference(name, speaker):
+        logger.warning(
+            "resolve_person.reject_self_reference display_name=%s speaker=%s",
+            name, speaker,
+        )
+        return {
+            "status": "error",
+            "message": (
+                f"display_name 不能是说话人自己({name!r})—— "
+                "请传对方(另一个人)的名字"
+            ),
+        }
+
     try:
+        # 目标节点的身份信息(声纹 user_id)—— 声纹命中时才有。
+        # 建节点时必须带上,别把已知身份的人标成"没声纹"。
+        target_user_id = ""
+
         # ---- 第二轮:用户已确认是哪个候选人 ----
         if candidate_node_id:
             node = _graph_store.get_node(candidate_node_id)
@@ -165,6 +193,7 @@ async def resolve_person(
                     "message": f"候选节点不存在: {candidate_node_id}",
                 }
             target_id = candidate_node_id
+            target_user_id = node.user_id or ""
             known = True
         else:
             # ---- 第一轮:解析 / 消歧 ----
@@ -179,41 +208,76 @@ async def resolve_person(
             #
             # 不区分的话,用户每提一次"张伟"就要被问一次"是不是这个人",
             # 第二次以后就是纯噪音。
-            all_candidates = _resolver.find_candidates(name)
-            reusable = _filter_reusable(all_candidates, speaker, rel)
-            if reusable:
-                # 命中"同一个人" → 直接复用,不问
-                target_id = reusable[0].node_id
+            #
+            # 🆕 2026-12-03:**先查声纹档案(路径 A)**。
+            # 若这个人已经录了声纹,声纹库里有他的 user_id —— 那是
+            # **最权威的身份**,比"图里有几个叫张伟的"可靠得多。
+            # 走路径 A 能直接拿到 ``person:spk_xxx``(他的真身节点),
+            # 不需要问用户,也不会张冠李戴。
+            voice_node = await _resolver.resolve_by_voice(name)
+            if voice_node is not None:
+                target_id = voice_node.node_id
+                target_user_id = voice_node.user_id or ""
                 known = True
-            elif all_candidates:
-                # ⚠️ 同名但不是同一个人 → 需要向用户确认(不建边)
-                payload = [
-                    {
-                        "node_id": c.node_id,
-                        "name": c.name,
-                        "summary": c.summary,
-                        "voice_bound": c.voice_bound,
-                    }
-                    for c in all_candidates
-                ]
+                # 🆕 2026-12-04(方案 A):**用声纹档案里的显示名建节点**。
+                #
+                # 声纹档案是**最权威**的名字来源 —— 比 LLM 传进来的
+                # ``display_name`` 更可靠(LLM 可能传"我"、可能漏字、
+                # 可能用错称呼)。
+                #
+                # ⚠️ **不能用 ``voice_node.name``** —— 那可能是**库里
+                # 已有节点的名字**,而那个节点的名字可能是历史遗留的
+                # "我"(老数据)。用它会把正确的名字覆盖成"我",
+                # 而且**永远改不回来**(下次 resolve_by_voice 走
+                # "图里已有该 user_id 的节点"分支,直接返回这个坏节点)。
+                #
+                # 所以要从**声纹档案**拿名字(权威、且不受图里脏数据影响)。
+                voice_display = await _voice_display_name(target_user_id)
+                if voice_display and voice_display != name:
+                    name = voice_display
                 logger.info(
-                    "resolve_person.needs_confirmation name=%s candidates=%s",
-                    name, len(payload),
+                    "resolve_person.voice_resolved name=%s node_id=%s",
+                    name, target_id,
                 )
-                return {
-                    "status": "needs_confirmation",
-                    "display_name": name,
-                    "candidates": payload,
-                    "message": (
-                        f"图里已有名为'{name}'的人,请先向用户确认是哪一个。"
-                    ),
-                }
             else:
-                node = await _resolver.resolve(name)
-                if node is None:
-                    return {"status": "error", "message": "无法解析该人物"}
-                target_id = node.node_id
-                known = False
+                target_user_id = ""
+                all_candidates = _resolver.find_candidates(name)
+                reusable = _filter_reusable(all_candidates, speaker, rel)
+                if reusable:
+                    # 命中"同一个人" → 直接复用,不问
+                    target_id = reusable[0].node_id
+                    target_user_id = reusable[0].user_id or ""
+                    known = True
+                elif all_candidates:
+                    # ⚠️ 同名但不是同一个人 → 需要向用户确认(不建边)
+                    payload = [
+                        {
+                            "node_id": c.node_id,
+                            "name": c.name,
+                            "summary": c.summary,
+                            "voice_bound": c.voice_bound,
+                        }
+                        for c in all_candidates
+                    ]
+                    logger.info(
+                        "resolve_person.needs_confirmation name=%s candidates=%s",
+                        name, len(payload),
+                    )
+                    return {
+                        "status": "needs_confirmation",
+                        "display_name": name,
+                        "candidates": payload,
+                        "message": (
+                            f"图里已有名为'{name}'的人,请先向用户确认是哪一个。"
+                        ),
+                    }
+                else:
+                    node = await _resolver.resolve(name)
+                    if node is None:
+                        return {"status": "error", "message": "无法解析该人物"}
+                    target_id = node.node_id
+                    target_user_id = node.user_id or ""
+                    known = False
 
         # ---- 建节点 + 建边 ----
         edge_created = await _build_edge(
@@ -221,6 +285,7 @@ async def resolve_person(
             target_id=target_id,
             relation_type=rel,
             display_name=name,
+            target_user_id=target_user_id,
         )
 
         target = _graph_store.get_node(target_id)
@@ -238,6 +303,90 @@ async def resolve_person(
     except Exception as e:  # noqa: BLE001
         logger.warning("resolve_person.failed name=%s err=%s", name, e)
         return {"status": "error", "message": f"操作失败: {e}"}
+
+
+#: 第一人称自称 —— 指代说话人本人
+_SELF_REFERENCE_NAMES = frozenset({"我", "本人", "我自己", "咱", "俺"})
+
+
+def _is_self_reference(name: str, speaker: str) -> bool:
+    """判断 ``display_name`` 是不是在指代说话人自己。
+
+    🆕 2026-12-04:LLM 偶尔会把 speaker 的自称传进 ``display_name``
+    (``"我"``)—— 这时建出来的是"自己和自己的关系",而且会**覆盖掉**
+    说话人节点的真实名字(方案 A 刚换上的显示名被顶回"我")。
+
+    Args:
+        name: LLM 传进来的名字。
+        speaker: 说话人 user_id。
+
+    Returns:
+        True = 指代说话人自己,应该拒绝。
+    """
+    if not name:
+        return False
+    if name in _SELF_REFERENCE_NAMES:
+        return True
+    return bool(speaker) and name == speaker.strip()
+
+
+async def _voice_display_name(user_id: str) -> str:
+    """按 user_id 从**声纹档案**取显示名。
+
+    ⚠️ 和 ``_speaker_display_name`` 的区别:
+    - ``_speaker_display_name``:取**说话人**的名字(建说话人节点用)
+    - ``_voice_display_name``:取**目标人物**的名字(建目标节点用)
+
+    两者都只认**声纹档案**里的名字 —— 绝不读图里节点的名字。
+    原因是图里可能残留历史脏数据(比如所有说话人节点都叫"我"),
+    拿它当名字会把正确的名字覆盖成脏值,而且**改不回来**
+    (下次解析直接命中那个坏节点)。
+
+    Args:
+        user_id: 声纹 user_id。
+
+    Returns:
+        显示名;查不到返回空串。
+    """
+    if not user_id or _resolver is None:
+        return ""
+    getter = getattr(_resolver, "display_name_for", None)
+    if getter is None:
+        return ""
+    try:
+        return await getter(user_id) or ""
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "resolve_person.voice_display_name_failed user_id=%s err=%s",
+            user_id, e,
+        )
+        return ""
+
+
+async def _speaker_display_name(speaker: str) -> str:
+    """说话人的真实显示名(查声纹档案)。
+
+    🆕 2026-12-04(方案 A):说话人节点用真实名字,不再一律叫"我"。
+
+    ⚠️ 所有说话人节点都叫"我" → 多用户场景下图里有一堆同名"我"
+    节点 → 召回时按名字匹配会**同时命中所有说话人节点**,
+    把别人的关系串台进来。
+
+    查不到就回退成"我"(保留旧行为,总比写成 user_id 强)。
+    """
+    if not speaker or _resolver is None:
+        return "我"
+    getter = getattr(_resolver, "display_name_for", None)
+    if getter is None:
+        return "我"
+    try:
+        name = await getter(speaker)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "resolve_person.display_name_failed user_id=%s err=%s", speaker, e,
+        )
+        return "我"
+    return name or "我"
 
 
 def _filter_reusable(
@@ -288,6 +437,7 @@ async def _build_edge(    *,
     target_id: str,
     relation_type: str,
     display_name: str,
+    target_user_id: str = "",
 ) -> bool:
     """建边(幂等)。
 
@@ -296,6 +446,8 @@ async def _build_edge(    *,
         target_id: 目标节点 id。
         relation_type: 关系类型。
         display_name: 目标名字(生成 fact 句用)。
+        target_user_id: 目标的声纹 user_id(声纹档案命中时才有)。
+            建节点时带上它,别把已知身份的人标成"没声纹"。
 
     Returns:
         True = 新建了边;False = 边已存在(幂等)。
@@ -306,23 +458,63 @@ async def _build_edge(    *,
     source = _graph_store.find_node_by_user_id(speaker)
     if source is None:
         source_id = f"person:{speaker}"
+        # 🆕 2026-12-04(方案 A):用真实显示名,不要一律叫"我"。
+        # 所有说话人节点都叫"我" → 多用户下召回会串台。
+        # 查不到就回退成"我"(保留旧行为)。
         _graph_store.upsert_node(
-            GraphNode(node_id=source_id, name="我", user_id=speaker, voice_bound=True)
+            GraphNode(
+                node_id=source_id,
+                name=await _speaker_display_name(speaker),
+                user_id=speaker,
+                voice_bound=True,
+            )
         )
     else:
         source_id = source.node_id
+        # 🆕 老数据兜底:节点名是"我" → 顺手升级成真实显示名
+        #
+        # ⚠️ **别用 `display_name` 这个名字** —— 它是**函数参数**
+        # (对方的名字)!这里赋值会把"对方是谁"覆盖成"说话人是谁",
+        # 于是 fact 变成"我是我的同事"这种废话、节点名也被写错。
+        if source.name == "我":
+            speaker_name = await _speaker_display_name(speaker)
+            if speaker_name and speaker_name != source.name:
+                source.name = speaker_name
+                _graph_store.upsert_node(source)
 
     # ⚠️ 目标节点必须先落库 —— 否则"边"指向一个不存在的节点,
     # 下一轮 find_candidates 就找不到它,同一个人会被当成陌生人重新建。
-    if _graph_store.get_node(target_id) is None:
-        _graph_store.upsert_node(GraphNode(node_id=target_id, name=display_name))
+    #
+    # 🆕 2026-12-03:**必须带上声纹信息**。走到这里说明我们已经知道
+    # 这个人的 user_id(声纹档案命中)—— 如果按普通名字节点建,
+    # 就丢了 ``user_id`` / ``voice_bound``,后果是:
+    #   - 图里明明知道张伟是谁,却标成"没声纹的人"
+    #   - 之后 ``find_node_by_user_id`` 查不到他 → 声纹识别路径失效
+    target = _graph_store.get_node(target_id)
+    if target is None:
+        _graph_store.upsert_node(
+            GraphNode(
+                node_id=target_id,
+                name=display_name,
+                user_id=target_user_id or "",
+                voice_bound=bool(target_user_id),
+            )
+        )
 
-    fact = f"{display_name}和我的关系是{relation_type}"
-    edge_id = make_edge_id(source_id, relation_type, target_id, fact)
+    # ⚠️ 方向必须和 LLM 抽图侧一致(见 writer._canonical_direction):
+    #    - 亲属关系:「对方 --谓词--> 我」
+    #    - 对称关系:按 node_id 字典序固定
+    #    否则同一个关系在两条通路里是两个方向 → 两条边并存。
+    src_id, tgt_id = _canonical_direction(
+        relation_type, source_id, target_id, speaker,
+    )
+
+    fact = _build_fact(display_name, relation_type)
+    edge_id = make_edge_id(src_id, relation_type, tgt_id)
     edge = GraphEdge(
         edge_id=edge_id,
-        source_id=source_id,
-        target_id=target_id,
+        source_id=src_id,
+        target_id=tgt_id,
         relation_type=relation_type,
         fact=fact,
         speaker=speaker,
@@ -332,10 +524,101 @@ async def _build_edge(    *,
     return _graph_store.upsert_edge(edge)
 
 
+#: 亲属类谓词 —— 方向有语义,统一存成「对方 --谓词--> 说话人」
+_FAMILY_PREDICATES = frozenset({
+    "IS_MOTHER_OF",
+    "IS_FATHER_OF",
+    "IS_PARENT_OF",
+    "IS_CHILD_OF",
+    "IS_SIBLING_OF",
+    "IS_SPOUSE_OF",
+    "IS_PARTNER_OF",
+    "IS_FAMILY_OF",
+})
+
+
+def _canonical_direction(
+    relation_type: str,
+    source_id: str,
+    target_id: str,
+    speaker: str,
+) -> tuple[str, str]:
+    """边的方向归一 —— 必须和 ``writer._canonical_direction`` 一致。
+
+    ⚠️ 两条通路(LLM 抽图 / 本 tool)必须给出**同一个方向**,
+    否则同一个关系会有两条边(不同 edge_id)。
+
+    - 对称谓词 → 按 node_id 字典序固定
+    - 亲属谓词 → 「对方 --谓词--> 说话人」
+    - 其他     → 原样
+
+    🆕 2026-12-03:直接复用 writer 里的实现 —— 之前两边各写一份,
+    现在 writer 那份会按 **user_id** 识别说话人(说话人节点可能是
+    名字锚点形态,不是 ``person:<user_id>``)。两边必须同步。
+    """
+    from smartbutler.emotion.memory.graph.writer import (
+        _canonical_direction as _writer_canonical,
+    )
+
+    return _writer_canonical(
+        relation_type, source_id, target_id, speaker, _graph_store,
+    )
+
+
 def _now_iso() -> str:
     from datetime import UTC, datetime
 
     return datetime.now(UTC).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# fact 句生成
+# ---------------------------------------------------------------------------
+
+# 谓词 → 中文短语(用于生成**自然语言** fact 句)
+#
+# 🆕 为什么不能直接拼 ``f"{name}和我的关系是{relation_type}"``(2026-12-02 修):
+# 那样生成的 fact 是 "王秀英和我的关系是IS_MOTHER_OF" ——
+# - 节点 summary 就是拿活跃边的 fact 拼的 → summary 变成一堆
+#   "X 和我的关系是 Y"的废话,而 summary 的用途是**向用户描述这个人**
+#   ("是不是这个人:张伟,我的同事,在XX公司工作?")
+# - 而且这条 fact 里塞着 SCREAMING_SNAKE 常量,语义上完全冗余
+#   (谓词字段已经表达了同样的信息)
+#
+# 所以这里生成**人话**:关系类型翻成中文短语,拼成一句完整的话。
+_RELATION_PHRASES: dict[str, str] = {
+    "IS_FAMILY_OF": "是我的家人",
+    "IS_MOTHER_OF": "是我的母亲",
+    "IS_FATHER_OF": "是我的父亲",
+    "IS_PARENT_OF": "是我的父母",
+    "IS_CHILD_OF": "是我的子女",
+    "IS_SIBLING_OF": "是我的兄弟姐妹",
+    "IS_SPOUSE_OF": "是我的配偶",
+    "IS_PARTNER_OF": "是我的伴侣",
+    "IS_FRIEND_OF": "是我的朋友",
+    "KNOWS": "是我认识的人",
+    "WORKS_WITH": "是我的同事",
+    "REPORTS_TO": "是我的上司",
+    "IS_COLLEAGUE_OF": "是我的同事",
+    "MANAGES": "是我的下属",
+}
+
+
+def _build_fact(display_name: str, relation_type: str) -> str:
+    """生成自然语言的 fact 句。
+
+    Args:
+        display_name: 对方名字。
+        relation_type: 关系类型(大写下划线)。
+
+    Returns:
+        一句完整的中文事实句,如 "王秀英是我的母亲"。
+    """
+    phrase = _RELATION_PHRASES.get(relation_type)
+    if phrase is None:
+        # 未知谓词:不暴露 SCREAMING_SNAKE 常量,降级成中性描述
+        return f"{display_name}和我有关系"
+    return f"{display_name}{phrase}"
 
 
 __all__ = [

@@ -656,9 +656,11 @@ class MemoryFacade:
 
         # 1) 说话人锚定
         user_id = getattr(ctx, "user_id", "") if ctx else ""
+        speaker_node_id = ""
         if user_id:
             node = self._graph_store.find_node_by_user_id(user_id)
             if node is not None:
+                speaker_node_id = node.node_id
                 for e in self._graph_store.find_edges_for_node(
                     node.node_id, only_active=True, limit=self._graph_max_edges * 2
                 ):
@@ -673,8 +675,30 @@ class MemoryFacade:
         #
         # 反过来做:遍历图里的节点,看它的名字是否出现在 query 里。
         # 图里有哪些人我们是知道的 —— 这比猜准得多。
+        #
+        # 🆕 2026-12-04(方案 C):**跳过"别的说话人"的节点**。
+        #
+        # 路径 2 的职责是"补充 query 里提到的**别人**的关系";
+        # 当前说话人自己的关系路径 1 已经全给了。不排除的话:
+        #   - 说话人节点名叫"我" → 任何含"我"的 query 都会命中它
+        #   - 多用户场景下所有说话人节点都叫"我" → **全部命中**
+        #     → 把别人的关系串台进来
+        #
+        # ⚠️ **判据是"这条边属于谁",不是"节点叫什么"**:
+        # 节点名"我"只是**旧数据**的产物(方案 A 之后说话人节点用
+        # 真实显示名)。真正要排除的是**其他用户**的说话人节点。
+        #
+        # 判据:节点带 ``user_id`` 且**不是当前说话人** → 它是别人的
+        # 说话人节点 → 跳过。带 ``user_id`` 但没有 ``user_id`` 的节点
+        # (老数据 / 只被提到过的人)→ 保留,否则"我妈是谁"这种问句
+        # 就再也召回不了母亲的边了。
         for node in self._iter_all_nodes():
             if not node.name:
+                continue
+            if speaker_node_id and node.node_id == speaker_node_id:
+                continue
+            # ⚠️ 别人的说话人节点 → 跳过(它的关系跟当前问句无关)
+            if node.user_id and node.user_id != user_id:
                 continue
             if node.name not in query:
                 continue

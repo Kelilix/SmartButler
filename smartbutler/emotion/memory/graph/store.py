@@ -227,6 +227,29 @@ class GraphStore:
         out = [_row_to_node(r) for r in rows]
         return [n for n in out if n is not None]
 
+    def list_edges(self, *, only_active: bool = False) -> list[GraphEdge]:
+        """列出所有边(测试 / 诊断用)。
+
+        ⚠️ 边是**有向**的 —— 判断方向请看 ``source_id`` / ``target_id``,
+        不要用 :meth:`find_edges_by_pair`(那个是无向的,为了对称关系
+        两个方向都查)。
+
+        Args:
+            only_active: True = 只返回未失效的边。
+
+        Returns:
+            边列表(按 created_at 排序)。
+        """
+        sql = "SELECT * FROM graph_edges"
+        params: list[Any] = []
+        if only_active:
+            sql += " WHERE invalid_at IS NULL"
+        sql += " ORDER BY created_at, edge_id"
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = [_row_to_edge(r) for r in rows]
+        return [e for e in out if e is not None]
+
     def add_alias(self, node_id: str, alias: str) -> None:
         """给节点追加一个别名(保序去重)。"""
         if not alias:
@@ -340,15 +363,41 @@ class GraphStore:
     def upsert_edge(self, edge: GraphEdge) -> bool:
         """插入或追加边。
 
-        - ``edge_id`` 已存在 → **只追加 task_ids**,不覆盖内容(零写压力)
+        - ``edge_id`` 已存在 → **只追加 task_ids**;若新来的 fact 更
+          **详细**(更长、含更多细节),则**更新 fact**(见下)
         - ``edge_id`` 不存在 → 插入
+
+        ⚠️ **fact 更新规则(2026-12-02 修)**:
+        边的 id 只由「端点 + 谓词」决定(见 ``models.make_edge_id``),
+        所以同一条关系会被**反复命中**。第一次落库的 fact 可能很干巴
+        (``"王秀英是我的母亲"``),后面用户说了更详细的
+        (``"我妈妈叫王秀英,在家帮我带孩子"``)—— 后者信息量更大,
+        应该替掉前者,否则节点 summary 一直是干巴的那句。
+
+        判据:**新 fact 更长**才替换(长度 ≈ 信息量的可靠代理;
+        真正的语义比较交给矛盾消解器)。
+
+        ⚠️ **复活语义(2026-12-03 修)**:
+        ``edge_id`` 只由「端点 + 谓词」决定,所以**同谓词的矛盾关系
+        会撞到同一行**。矛盾消解的流程是:
+
+            1. ``invalidate_edge(old)``  → 老边打上 ``invalid_at``
+            2. ``upsert_edge(new)``      → 新边 **edge_id 与老边相同**
+
+        第 2 步会发现行已存在 → 只追加 task_ids → 结果是**关系既被
+        标记失效、又带着新 fact,永远活不过来**。
+
+        所以这里额外处理:**已失效的边被新 fact 覆盖时,要复活它**
+        (清掉 ``invalid_at`` / ``expired_at``)—— 因为这条边代表的
+        关系已经被"重新确认"了。
 
         Returns:
             True = 新增;False = 已存在(仅追加溯源)。
         """
         with self._lock, self._conn() as conn:
             row = conn.execute(
-                "SELECT task_ids FROM graph_edges WHERE edge_id = ?", (edge.edge_id,)
+                "SELECT task_ids, fact, invalid_at FROM graph_edges WHERE edge_id = ?",
+                (edge.edge_id,),
             ).fetchone()
             if row is None:
                 conn.execute(
@@ -364,10 +413,47 @@ class GraphStore:
                 return True
 
             merged = _merge_names(_load_json_list(row["task_ids"]), edge.task_ids)
-            conn.execute(
-                "UPDATE graph_edges SET task_ids = ? WHERE edge_id = ?",
-                (json.dumps(merged, ensure_ascii=False), edge.edge_id),
-            )
+            old_fact = row["fact"] or ""
+            new_fact = edge.fact or ""
+            was_invalid = bool(row["invalid_at"])
+
+            if len(new_fact) > len(old_fact):
+                # ⚠️ 复活:老边被标记失效后,同谓词的新事实又命中同一行
+                # → 清掉失效标记,让这条边重新生效。
+                if was_invalid:
+                    conn.execute(
+                        "UPDATE graph_edges SET task_ids = ?, fact = ?, "
+                        "invalid_at = NULL, expired_at = NULL, valid_at = ? "
+                        "WHERE edge_id = ?",
+                        (
+                            json.dumps(merged, ensure_ascii=False),
+                            new_fact,
+                            edge.valid_at,
+                            edge.edge_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE graph_edges SET task_ids = ?, fact = ? WHERE edge_id = ?",
+                        (
+                            json.dumps(merged, ensure_ascii=False),
+                            new_fact,
+                            edge.edge_id,
+                        ),
+                    )
+            elif was_invalid:
+                # fact 没变长,但边曾被失效 —— 同样要复活
+                # (否则"重新说了一次同样的关系"会永远保持失效状态)
+                conn.execute(
+                    "UPDATE graph_edges SET task_ids = ?, invalid_at = NULL, "
+                    "expired_at = NULL WHERE edge_id = ?",
+                    (json.dumps(merged, ensure_ascii=False), edge.edge_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE graph_edges SET task_ids = ? WHERE edge_id = ?",
+                    (json.dumps(merged, ensure_ascii=False), edge.edge_id),
+                )
             conn.commit()
             return False
 

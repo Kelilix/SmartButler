@@ -82,6 +82,20 @@ class PersonResolver:
         if node is not None:
             return node
 
+        # 路径 A':节点名**恰好等于某个 user_id** → 锚到那个人的节点
+        #
+        # 🆕 2026-12-02 探针实测踩到:
+        # LLM 抽图时有时会把说话人的 user_id 直接当节点名吐出来
+        # (节点名 = "probe_user" 而不是"我")。若不处理,会建出
+        # ``person:name:<hash("probe_user")>`` —— 一个和真身
+        # ``person:probe_user`` 重名的分身,关系边全挂在假节点上。
+        #
+        # 这里按 user_id 反查:只要图里已经有一个绑定了该 user_id 的
+        # 节点,就复用它(保住它已有的边和别名)。
+        node = self._store.find_node_by_user_id(name.strip())
+        if node is not None:
+            return node
+
         # 路径 B:图内名字匹配
         candidates = self._store.find_nodes_by_name(name)
         if candidates:
@@ -150,6 +164,19 @@ class PersonResolver:
         # 图里已有这个 user_id 的节点?→ 用它(保住已有边)
         existing = self._store.find_node_by_user_id(user_id)
         if existing is not None:
+            # 🆕 2026-12-04(方案 A):**节点名用声纹档案里的显示名**。
+            #
+            # ⚠️ 库里的节点名可能是**历史脏数据**(比如早期所有说话人
+            # 节点都硬编码成"我")。声纹档案是**最权威**的名字来源,
+            # 所以这里用它覆盖 —— 否则错误的节点名会**一直传下去**
+            # (每次 resolve 都命中这个坏节点,谁也修不好它)。
+            #
+            # 只在档案里确实登记了名字时才覆盖 —— 没登记就保持原样,
+            # 避免把节点名写成 user_id 之类的垃圾值。
+            display_name = getattr(profile, "display_name", "") or ""
+            if display_name and display_name != existing.name:
+                existing.name = display_name
+                self._store.upsert_node(existing)
             return existing
 
         # 图里没有 → 声纹锚定的"待建"节点
@@ -161,6 +188,33 @@ class PersonResolver:
             user_id=user_id,
             voice_bound=True,
         )
+
+    async def display_name_for(self, user_id: str) -> str:
+        """按 user_id 查显示名(声纹档案里登记的名字)。
+
+        用于给**说话人节点**起一个真实的名字 —— 之前所有说话人节点
+        都叫"我",导致多用户场景下出现一堆同名"我"节点,
+        召回时按名字匹配会串台(见 ``facade._collect_graph_edges``)。
+
+        Args:
+            user_id: 说话人的 user_id。
+
+        Returns:
+            显示名;查不到返回空串(调用方应回退到别处)。
+        """
+        if not user_id or self._registry is None:
+            return ""
+        try:
+            profile = await self._registry.get(user_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "graph_resolver.display_name_lookup_failed user_id=%s err=%s",
+                user_id, e,
+            )
+            return ""
+        if profile is None:
+            return ""
+        return getattr(profile, "display_name", "") or ""
 
     # ------------------------------------------------------------------
     # 工具

@@ -1,4 +1,7 @@
-"""GraphExtractor + PersonResolver 单元测试(Phase 9 Step 3.2 / 3.3)。"""
+"""GraphExtractor + PersonResolver 单元测试(Phase 9 Step 3.2 / 3.3)。
+
+⚠️ 2026-12-03:mock 对象已抽到 ``graph_fixtures.py``(共享)。
+"""
 from __future__ import annotations
 
 import json
@@ -19,40 +22,11 @@ from smartbutler.emotion.memory.graph.extractor import (
 from smartbutler.emotion.memory.graph.models import GraphNode
 from smartbutler.emotion.memory.graph.resolver import PersonResolver
 from smartbutler.emotion.memory.graph.store import GraphStore
-
-
-class _FakeLLM:
-    """假 LLM:返回预设内容(可模拟失败)。"""
-
-    def __init__(self, content: str = "", *, raise_exc: bool = False) -> None:
-        self.content = content
-        self.raise_exc = raise_exc
-        self.calls: list[list[Any]] = []
-
-    async def chat(self, messages: list[Any], **kw: Any) -> Any:
-        self.calls.append(messages)
-        if self.raise_exc:
-            raise RuntimeError("boom")
-
-        class _Resp:
-            def __init__(self, c: str) -> None:
-                self.content = c
-
-        return _Resp(self.content)
-
-
-class _FakeProfile:
-    def __init__(self, user_id: str, display_name: str) -> None:
-        self.user_id = user_id
-        self.display_name = display_name
-
-
-class _FakeRegistry:
-    def __init__(self, profiles: dict[str, _FakeProfile]) -> None:
-        self._profiles = profiles
-
-    async def get_by_display_name(self, name: str) -> _FakeProfile | None:
-        return self._profiles.get(name.strip())
+from tests.unit.emotion.memory.graph_fixtures import (
+    FakeLLM,
+    FakeProfile,
+    FakeRegistry,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +60,7 @@ def test_parse_json_invalid_returns_none():
 @pytest.mark.asyncio
 async def test_extract_nodes_and_edges():
     """标准 JSON → 正确解析节点与边。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "我", "type": "Person"}, {"name": "张女士", "type": "Person"}],
         "edges": [{
             "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张女士",
@@ -107,7 +81,7 @@ async def test_extract_nodes_and_edges():
 @pytest.mark.asyncio
 async def test_extract_drops_edge_with_invalid_endpoint():
     """⚠️ 端点不在人物列表 → 丢弃(防 LLM 编造端点)。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "我", "type": "Person"}],
         "edges": [{
             "source": "我", "relation_type": "KNOWS", "target": "编造的人",
@@ -123,7 +97,7 @@ async def test_extract_drops_edge_with_invalid_endpoint():
 @pytest.mark.asyncio
 async def test_extract_degrades_unknown_predicate():
     """谓词不在词表 → 降级 RELATES_TO,保留 fact 句。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "A", "type": "Person"}, {"name": "B", "type": "Person"}],
         "edges": [{
             "source": "A", "relation_type": "SOME_UNKNOWN_REL", "target": "B",
@@ -141,7 +115,7 @@ async def test_extract_degrades_unknown_predicate():
 @pytest.mark.asyncio
 async def test_extract_drops_non_person_node():
     """⚠️ LLM 抽出公司/地点 → 节点丢弃,相关边也丢弃。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [
             {"name": "我", "type": "Person"},
             {"name": "上海", "type": "Location"},
@@ -158,9 +132,120 @@ async def test_extract_drops_non_person_node():
 
 
 @pytest.mark.asyncio
+async def test_extract_replaces_first_person_with_speaker():
+    """🆕 "我" → 本次说话人(避免建出 person:name:<hash("我")> 流动节点)。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "王秀英", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_MOTHER_OF", "target": "王秀英",
+            "fact": "我妈妈叫王秀英，在家帮我带孩子。", "fact_ref": "1",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈妈叫王秀英")], speaker="u1")
+    assert result.nodes == ["u1", "王秀英"]
+    assert len(result.edges) == 1
+    assert result.edges[0].source == "u1"
+    assert result.edges[0].target == "王秀英"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_first_person_without_speaker():
+    """没有 speaker(空) → 保留"我",不做替换。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "王秀英", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_MOTHER_OF", "target": "王秀英",
+            "fact": "我妈妈叫王秀英。",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈妈叫王秀英")])
+    assert "我" in result.nodes
+    assert result.edges[0].source == "我"
+
+
+@pytest.mark.asyncio
+async def test_extract_does_not_replace_kin_terms():
+    """🆕 亲属称谓("我妈")**不是**第一人称 —— 不能被换成本人。
+
+    "我妈"指代**另一个人**;若被换成本人,关系边就自指了。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "我妈", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_MOTHER_OF", "target": "我妈",
+            "fact": "我妈叫王秀英。",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈叫王秀英")], speaker="u1")
+    assert "我妈" in result.nodes
+    assert result.edges[0].target == "我妈"
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_degenerate_fact():
+    """🆕 fact 只是把谓词复述成句子 → 丢弃。
+
+    实测 LLM 会输出 "王秀英和我的关系是IS_MOTHER_OF" ——
+    这种句子零信息量,存进去会让节点 summary 变成废话。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "王秀英", "type": "Person"}],
+        "edges": [{
+            "source": "王秀英", "relation_type": "IS_MOTHER_OF", "target": "我",
+            "fact": "王秀英和我的关系是IS_MOTHER_OF",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈妈叫王秀英")])
+    assert result.edges == []
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_generic_name_node():
+    """🆕 泛指名词("孩子")不能建节点。
+
+    实测:"我妈妈王秀英在家帮我带孩子" → LLM 抽出节点"孩子"。
+    它不是**具体的人**,建出来的节点下次提到"孩子"会被误认成同一个人。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [
+            {"name": "王秀英", "type": "Person"},
+            {"name": "孩子", "type": "Person"},
+        ],
+        "edges": [{
+            "source": "孩子", "relation_type": "IS_CHILD_OF", "target": "王秀英",
+            "fact": "孩子是王秀英带的孩子",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈妈王秀英在家帮我带孩子")])
+    assert "孩子" not in result.nodes
+    # 端点没了,相关边也一起丢
+    assert result.edges == []
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_relation_template_fact():
+    """🆕 "…的关系是…" 模板句也丢弃(不含谓词常量时同样退化)。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "A", "type": "Person"}, {"name": "B", "type": "Person"}],
+        "edges": [{
+            "source": "A", "relation_type": "KNOWS", "target": "B",
+            "fact": "A 和 B 的关系是认识",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "A认识B")])
+    assert result.edges == []
+
+
+@pytest.mark.asyncio
 async def test_extract_drops_self_relation():
     """自己跟自己没关系。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "我", "type": "Person"}],
         "edges": [{
             "source": "我", "relation_type": "KNOWS", "target": "我", "fact": "我认识我",
@@ -172,6 +257,71 @@ async def test_extract_drops_self_relation():
 
 
 @pytest.mark.asyncio
+async def test_extract_drops_self_referential_fact():
+    """🆕 2026-12-04:fact 只说"我"、没提对方 → 丢弃。
+
+    实测 LLM 偶尔给一条正常的边配一句莫名其妙的 fact::
+
+        source="陈磊"  target="我"  relation="KNOWS"
+        fact="我是我认识的"
+
+    这句话对这条边零信息量,却是节点 summary 的唯一来源
+    (见 ``writer._refresh_summary``)—— 存进去 summary 就成了废话。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+            "fact": "我是我认识的",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[("u1", "我大学室友叫陈磊")], speaker="u1",
+    )
+    assert result.edges == [], "自指 fact 没被丢弃"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_fact_mentioning_other_party():
+    """回归:fact 里提到对方 → 正常保留。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+            "fact": "陈磊是我大学室友，好久没联系了",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[("u1", "我大学室友叫陈磊")], speaker="u1",
+    )
+    assert len(result.edges) == 1
+    assert result.edges[0].fact == "陈磊是我大学室友，好久没联系了"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_fact_without_first_person():
+    """回归:fact 不含第一人称、也没提对方 → **不**丢弃。
+
+    判据要求 fact 里出现第一人称才判自指 —— 纯客观描述
+    (如"两人在同一家公司")不该被误伤。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "WORKS_WITH", "target": "我",
+            "fact": "两人在同一家公司",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[("u1", "我和陈磊是同事")], speaker="u1",
+    )
+    assert len(result.edges) == 1
+
+
+@pytest.mark.asyncio
 async def test_extract_truncates_at_max_edges():
     """边数上限截断。"""
     nodes = [{"name": f"P{i}", "type": "Person"} for i in range(10)]
@@ -180,7 +330,7 @@ async def test_extract_truncates_at_max_edges():
          "fact": f"P0认识P{i}"}
         for i in range(1, 10)
     ]
-    llm = _FakeLLM(json.dumps({"nodes": nodes, "edges": edges}))
+    llm = FakeLLM(json.dumps({"nodes": nodes, "edges": edges}))
     ex = GraphExtractor(llm=llm, max_edges=3)
     result = await ex.extract(facts=[("u1", "一堆关系")])
     assert len(result.edges) == 3
@@ -189,7 +339,7 @@ async def test_extract_truncates_at_max_edges():
 @pytest.mark.asyncio
 async def test_extract_llm_failure_returns_empty():
     """LLM 报错 → 返回空结果,不抛异常(降级)。"""
-    ex = GraphExtractor(llm=_FakeLLM(raise_exc=True))
+    ex = GraphExtractor(llm=FakeLLM(raise_exc=True))
     result = await ex.extract(facts=[("u1", "张女士是我朋友")])
     assert result.is_empty
 
@@ -197,7 +347,7 @@ async def test_extract_llm_failure_returns_empty():
 @pytest.mark.asyncio
 async def test_extract_bad_json_returns_empty():
     """JSON 畸形 → 返回空结果,不抛异常。"""
-    ex = GraphExtractor(llm=_FakeLLM("这不是 JSON"))
+    ex = GraphExtractor(llm=FakeLLM("这不是 JSON"))
     result = await ex.extract(facts=[("u1", "张女士是我朋友")])
     assert result.is_empty
 
@@ -213,7 +363,7 @@ async def test_extract_without_llm_returns_empty():
 @pytest.mark.asyncio
 async def test_extract_empty_facts_returns_empty():
     """没有 fact → 不调 LLM。"""
-    llm = _FakeLLM('{"nodes": [], "edges": []}')
+    llm = FakeLLM('{"nodes": [], "edges": []}')
     ex = GraphExtractor(llm=llm)
     result = await ex.extract(facts=[])
     assert result.is_empty
@@ -223,7 +373,7 @@ async def test_extract_empty_facts_returns_empty():
 @pytest.mark.asyncio
 async def test_extract_includes_facts_and_messages_in_prompt():
     """输入 = fact 骨架 + 原始消息(决策① A3)。"""
-    llm = _FakeLLM('{"nodes": [], "edges": []}')
+    llm = FakeLLM('{"nodes": [], "edges": []}')
     ex = GraphExtractor(llm=llm)
     await ex.extract(
         facts=[("spk_a", "张女士是我朋友")],
@@ -248,7 +398,7 @@ def store(tmp_path: Path) -> GraphStore:
 @pytest.mark.asyncio
 async def test_resolve_path_a_voice_anchor(store: GraphStore):
     """路径 A:声纹档案命中 → person:<user_id>。"""
-    registry = _FakeRegistry({"张女士": _FakeProfile("spk_a3f9", "张女士")})
+    registry = FakeRegistry({"张女士": FakeProfile("spk_a3f9", "张女士")})
     resolver = PersonResolver(store=store, registry=registry)
     node = await resolver.resolve("张女士")
     assert node is not None
@@ -286,7 +436,7 @@ async def test_resolve_prefers_existing_graph_node_over_new_voice_anchor(store: 
         GraphNode(node_id="person:name:abc", name="张女士", user_id="spk_a3f9",
                   voice_bound=True)
     )
-    registry = _FakeRegistry({"张女士": _FakeProfile("spk_a3f9", "张女士")})
+    registry = FakeRegistry({"张女士": FakeProfile("spk_a3f9", "张女士")})
     resolver = PersonResolver(store=store, registry=registry)
     node = await resolver.resolve("张女士")
     assert node is not None

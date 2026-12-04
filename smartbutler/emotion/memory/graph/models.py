@@ -148,16 +148,27 @@ def make_edge_id(
     source_id: str,
     relation_type: str,
     target_id: str,
-    fact: str,
+    fact: str = "",
 ) -> str:
     """生成边 id(幂等基石)。
 
-    ``sha256(source_id | relation_type | target_id | normalize(fact))``
+    ``sha256(source_id | relation_type | target_id)``
 
-    同源同目标同事实 → 同 id → 判重命中时**不新增**,只追加 ``task_ids``。
+    ⚠️ **2026-12-02 修**:原来把 ``fact`` 也算进哈希,导致
+    同一条关系换个说法就是一条新边:
+
+        "我妈妈叫王秀英,在家帮我带孩子"  → edge_id_A
+        "王秀英是我妈,这个我之前说过了"   → edge_id_B
+
+    两条边同时活跃 → 召回时重复、summary 里重复、矛盾消解被绕过。
+
+    正确语义:**边的身份是「谁 — 什么关系 — 谁」,fact 只是证据句**。
+    所以哈希里只放端点和谓词;fact 变了就**更新**这条边的 fact,
+    而不是新建一条边。
+
+    ``fact`` 参数保留是为了兼容旧调用方(会被忽略)。
     """
-    normalized_fact = "".join(fact.split()).lower()
-    raw = f"{source_id}|{relation_type}|{target_id}|{normalized_fact}"
+    raw = f"{source_id}|{relation_type}|{target_id}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

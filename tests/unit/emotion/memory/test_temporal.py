@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -625,10 +625,14 @@ def test_render_time_hint_marks_invalidation_and_expiry() -> None:
     })
     assert "失效" in hint2
 
-    # 区间已过期(现在是 2026-11-04,区间是 2026-01)
+    # 区间已过期(区间结束于 30 天前)
+    now = datetime.now(UTC)
     hint3 = MemoryFacade._render_time_hint({
         "content": "我那阵子在杭州出差",
-        "tags": [valid_at_tag("2026-01-01/2026-01-31")],
+        "tags": [valid_at_tag(
+            f"{(now - timedelta(days=60)).date().isoformat()}"
+            f"/{(now - timedelta(days=30)).date().isoformat()}"
+        )],
     })
     assert "当前已不适用" in hint3
 
@@ -644,13 +648,23 @@ def test_render_time_hint_distinguishes_pending_from_expired() -> None:
       → LLM 会把用户明天的安排当成"已经作废"
     - "1月29号是我生日"(周期)旧实现渲染成"当前已不适用"
       → 荒谬,生日全年都成立
+
+    ⚠️ **必须用相对日期**(相对"现在")—— 判定逻辑
+    ``is_valid_at_pending`` / ``is_valid_at_active`` 是拿
+    ``datetime.now(UTC)`` 做基准的。写死绝对日期的话,时间一过
+    测试就必然失败(之前写死 "2026-12-01",过了那天就挂)。
     """
     from smartbutler.emotion.memory.facade import MemoryFacade
+
+    now = datetime.now(UTC)
+    future_day = (now + timedelta(days=1)).date().isoformat()
+    past_start = (now - timedelta(days=60)).date().isoformat()
+    past_end = (now - timedelta(days=30)).date().isoformat()
 
     # 未来精确点 → 尚未生效
     hint_future = MemoryFacade._render_time_hint({
         "content": "我明天去上海",
-        "tags": [valid_at_tag("2026-12-01")],
+        "tags": [valid_at_tag(future_day)],
     })
     assert "尚未生效" in hint_future
     assert "当前已不适用" not in hint_future, "未来的事不能标成'已过期'"
@@ -658,7 +672,7 @@ def test_render_time_hint_distinguishes_pending_from_expired() -> None:
     # 已过期的区间 → 当前已不适用(且不是"尚未生效")
     hint_expired = MemoryFacade._render_time_hint({
         "content": "我那阵子在杭州出差",
-        "tags": [valid_at_tag("2026-01-01/2026-01-31")],
+        "tags": [valid_at_tag(f"{past_start}/{past_end}")],
     })
     assert "当前已不适用" in hint_expired
     assert "尚未生效" not in hint_expired

@@ -18,36 +18,12 @@ from smartbutler.emotion.memory.graph.models import GraphEdgeCandidate
 from smartbutler.emotion.memory.graph.resolver import PersonResolver
 from smartbutler.emotion.memory.graph.store import GraphStore
 from smartbutler.emotion.memory.graph.writer import GraphWriter
-
-
-class _FakeLLM:
-    def __init__(self, content: str) -> None:
-        self.content = content
-        self.calls: list[list[Any]] = []
-
-    async def chat(self, messages: list[Any], **kw: Any) -> Any:
-        self.calls.append(messages)
-
-        class _Resp:
-            def __init__(self, c: str) -> None:
-                self.content = c
-
-        return _Resp(self.content)
-
-
-class _FakeMsg:
-    def __init__(self, role: str, content: str, user_id: str = "") -> None:
-        self.role = role
-        self.content = content
-        self.user_id = user_id
-
-
-class _FakeTaskIndex:
-    def __init__(self, msgs: list[_FakeMsg]) -> None:
-        self._msgs = msgs
-
-    def iter_task_messages(self, task_id: str) -> list[_FakeMsg]:
-        return self._msgs
+from tests.unit.emotion.memory.graph_fixtures import (
+    FakeLLM,
+    FakeMsg,
+    FakeTaskIndex,
+    make_extraction_result as _result,
+)
 
 
 @pytest.fixture
@@ -58,20 +34,6 @@ def store(tmp_path: Path) -> GraphStore:
 @pytest.fixture
 def writer(store: GraphStore) -> GraphWriter:
     return GraphWriter(store=store, resolver=PersonResolver(store=store))
-
-
-def _result(
-    edges: list[tuple[str, str, str, str]],
-    nodes: list[str] | None = None,
-) -> ExtractionResult:
-    """构造抽取结果。``edges`` 是 (source, relation, target, fact) 列表。"""
-    res = ExtractionResult()
-    res.nodes = nodes or []
-    for src, rel, tgt, fact in edges:
-        res.edges.append(
-            GraphEdgeCandidate(source=src, relation_type=rel, target=tgt, fact=fact)
-        )
-    return res
 
 
 # ---------------------------------------------------------------------------
@@ -117,13 +79,25 @@ async def test_write_task_dedupes_within_batch(writer: GraphWriter, store: Graph
 
 @pytest.mark.asyncio
 async def test_write_task_keeps_different_facts_same_pair(writer: GraphWriter, store: GraphStore):
-    """同端点但 fact 不同 → 保留两条(可能是关系演进)。"""
+    """同端点同谓词 → **一条边**,fact 取信息量最大的那句。
+
+    ⚠️ **2026-12-02 语义变更**:原来 fact 不同就是两条边,导致
+    "张女士是我朋友" 和 "张女士是我最好的朋友,认识十年了" 并存 ——
+    同一个人的同一条关系在图里出现两次,召回重复、summary 重复。
+    现在边的身份只看「端点 + 谓词」,fact 变长了就**更新**它。
+    """
     res = _result([
         ("我", "IS_FRIEND_OF", "张女士", "张女士是我朋友"),
         ("我", "IS_FRIEND_OF", "张女士", "张女士是我最好的朋友,认识十年了"),
     ])
     _, edges = await writer.write_task(task_id="t-1", result=res, speaker="u1")
-    assert edges == 2
+    assert edges == 1
+
+    me = store.find_nodes_by_name("我")[0]
+    stored = store.find_edges_for_node(me.node_id)
+    assert len(stored) == 1
+    # 信息量最大的那句胜出
+    assert stored[0].fact == "张女士是我最好的朋友,认识十年了"
 
 
 @pytest.mark.asyncio
@@ -212,7 +186,7 @@ async def test_hook_extracts_and_writes(tmp_path: Path):
     """hook 端到端:task 消息 → 抽取 → 落库。"""
     store = GraphStore(tmp_path / "graph.db")
     writer = GraphWriter(store=store, resolver=PersonResolver(store=store))
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "我", "type": "Person"}, {"name": "张女士", "type": "Person"}],
         "edges": [{
             "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张女士",
@@ -224,9 +198,9 @@ async def test_hook_extracts_and_writes(tmp_path: Path):
     hook = GraphExtractHook(
         extractor=GraphExtractor(llm=llm),
         writer=writer,
-        task_index=_FakeTaskIndex([
-            _FakeMsg("user", "张女士是我朋友", "spk_u1"),
-            _FakeMsg("assistant", "好的,记住了"),
+        task_index=FakeTaskIndex([
+            FakeMsg("user", "张女士是我朋友", "spk_u1"),
+            FakeMsg("assistant", "好的,记住了"),
         ]),
     )
 
@@ -243,9 +217,9 @@ async def test_hook_disabled_does_nothing(tmp_path: Path):
     from smartbutler.emotion.memory.graph.extractor import GraphExtractor
 
     hook = GraphExtractHook(
-        extractor=GraphExtractor(llm=_FakeLLM('{"nodes": [], "edges": []}')),
+        extractor=GraphExtractor(llm=FakeLLM('{"nodes": [], "edges": []}')),
         writer=writer,
-        task_index=_FakeTaskIndex([_FakeMsg("user", "张女士是我朋友", "spk_u1")]),
+        task_index=FakeTaskIndex([FakeMsg("user", "张女士是我朋友", "spk_u1")]),
         enabled=False,
     )
     await hook._extract_and_write(task_id="t-1", title="闲聊")
@@ -258,7 +232,7 @@ async def test_hook_falls_back_to_title(tmp_path: Path):
     """读不到 task 消息 → 用 title 兜底。"""
     store = GraphStore(tmp_path / "graph.db")
     writer = GraphWriter(store=store, resolver=PersonResolver(store=store))
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "nodes": [{"name": "我", "type": "Person"}, {"name": "张女士", "type": "Person"}],
         "edges": [{
             "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张女士",
@@ -270,7 +244,7 @@ async def test_hook_falls_back_to_title(tmp_path: Path):
     hook = GraphExtractHook(
         extractor=GraphExtractor(llm=llm),
         writer=writer,
-        task_index=_FakeTaskIndex([]),
+        task_index=FakeTaskIndex([]),
     )
     await hook._extract_and_write(task_id="t-1", title="张女士是我朋友")
     assert store.stats()["edges"] == 1
@@ -288,10 +262,186 @@ async def test_hook_survives_task_index_error(tmp_path: Path):
             raise RuntimeError("db down")
 
     hook = GraphExtractHook(
-        extractor=GraphExtractor(llm=_FakeLLM('{"nodes": [], "edges": []}')),
+        extractor=GraphExtractor(llm=FakeLLM('{"nodes": [], "edges": []}')),
         writer=writer,
         task_index=_BrokenIndex(),
     )
     await hook._extract_and_write(task_id="t-1", title="闲聊")
     # 兜底用 title → 无边可抽,不算 failed
     assert store.stats()["edges"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 🆕 2026-12-03:多人说话 —— 说话人应解析到自己的节点
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_speaker_resolves_to_own_node_by_user_id(
+    writer: GraphWriter, store: GraphStore
+):
+    """说话人 → 按 user_id 找到自己的节点(而不是名字哈希节点)。
+
+    用户的预期:**以说话人的 user_id 找到对应的图节点,以此为主节点。**
+    """
+    from smartbutler.emotion.memory.graph.models import GraphNode
+
+    # 图里已经有张伟的声纹锚定节点(voiceprint 已登记)
+    store.upsert_node(
+        GraphNode(
+            node_id="person:spk_zhang",
+            name="张伟",
+            user_id="spk_zhang",
+            voice_bound=True,
+        )
+    )
+    res = _result([("spk_zhang", "IS_FRIEND_OF", "李女士", "李女士是张伟的朋友")])
+    await writer.write_task(task_id="t-m1", result=res, speaker="spk_zhang")
+
+    # 张伟的节点被复用了(没建出 person:name:<hash(spk_zhang)>)
+    assert len(store.find_nodes_by_name("张伟")) == 1
+    # 边挂在张伟的节点上
+    li = store.find_nodes_by_name("李女士")
+    assert len(li) == 1
+    edges = store.find_edges_by_pair("person:spk_zhang", li[0].node_id)
+    assert len(edges) == 1
+    assert edges[0].relation_type == "IS_FRIEND_OF"
+
+
+@pytest.mark.asyncio
+async def test_multi_speaker_each_gets_own_node(store: GraphStore):
+    """🆕 多人说话:各自的边挂在各自节点上。
+
+    场景:爸爸(dad)和妈妈(mom)先后说话,各提一个人。
+    期望:两个说话人各有自己的节点,边不混。
+    """
+    resolver = PersonResolver(store=store)
+    writer = GraphWriter(store=store, resolver=resolver)
+
+    # 爸爸说话
+    await writer.write_task(
+        task_id="t-dad",
+        result=_result([("dad", "IS_CHILD_OF", "小明", "小明是爸爸的孩子")]),
+        speaker="dad",
+    )
+    # 妈妈说话
+    await writer.write_task(
+        task_id="t-mom",
+        result=_result([("mom", "IS_CHILD_OF", "小红", "小红是妈妈的孩子")]),
+        speaker="mom",
+    )
+
+    # 两个说话人各有自己的节点
+    dad_node = store.find_node_by_user_id("dad")
+    mom_node = store.find_node_by_user_id("mom")
+    assert dad_node is not None and dad_node.node_id == "person:dad"
+    assert mom_node is not None and mom_node.node_id == "person:mom"
+
+    # 小明 --IS_CHILD_OF--> dad
+    xiaoming = store.find_nodes_by_name("小明")
+    assert len(xiaoming) == 1
+    e = store.find_edges_by_pair(xiaoming[0].node_id, "person:dad")
+    assert len(e) == 1 and e[0].relation_type == "IS_CHILD_OF"
+
+    # 小红 --IS_CHILD_OF--> mom
+    xiaohong = store.find_nodes_by_name("小红")
+    assert len(xiaohong) == 1
+    e2 = store.find_edges_by_pair(xiaohong[0].node_id, "person:mom")
+    assert len(e2) == 1 and e2[0].relation_type == "IS_CHILD_OF"
+
+
+@pytest.mark.asyncio
+async def test_hook_multi_speaker_uses_first_speaker_as_primary(tmp_path: Path):
+    """🆕 同一个 task 里多人说话 → 以**第一条**消息的说话人为主节点。
+
+    ⚠️ 这是当前实现的实际语义(见下方的说明):
+    ``GraphExtractHook._extract_and_write`` 取 ``facts[0][0]`` 当 speaker,
+    所以同一个 task 里第二个说话人的话,边也会挂到第一个说话人节点上。
+
+    单 task 单话题的正常对话里没问题(task 通常由一个人起头);
+    但"一家人同时聊天"这种多人混说的场景,边会归到起头的那个人。
+    """
+    store = GraphStore(tmp_path / "graph.db")
+    writer = GraphWriter(store=store, resolver=PersonResolver(store=store))
+    llm = FakeLLM(json.dumps({
+        "nodes": [
+            {"name": "我", "type": "Person"},
+            {"name": "小明", "type": "Person"},
+        ],
+        "edges": [{
+            "source": "我", "relation_type": "IS_CHILD_OF", "target": "小明",
+            "fact": "小明是我的孩子",
+        }],
+    }))
+    from smartbutler.emotion.memory.graph.extractor import GraphExtractor
+
+    hook = GraphExtractHook(
+        extractor=GraphExtractor(llm=llm),
+        writer=writer,
+        task_index=FakeTaskIndex([
+            FakeMsg("user", "小明是我的孩子", "mom"),
+            FakeMsg("user", "我们家孩子叫小明", "dad"),
+        ]),
+    )
+    await hook._extract_and_write(task_id="t-multi", title="聊孩子")
+
+    # 当前语义:以第一条(mom)为说话人
+    mom = store.find_node_by_user_id("mom")
+    assert mom is not None
+    xiaoming = store.find_nodes_by_name("小明")
+    assert len(xiaoming) == 1
+    e = store.find_edges_by_pair(xiaoming[0].node_id, mom.node_id)
+    assert len(e) == 1
+
+
+@pytest.mark.asyncio
+async def test_speaker_node_with_name_anchor_still_directions_correctly(
+    writer: GraphWriter, store: GraphStore
+):
+    """🆕 说话人节点是**名字锚点**形态时,亲属边方向也要归一对。
+
+    场景:张伟先在对话里被提到(建了 ``person:name:<hash>``),
+    后来才采集声纹 —— ``VoiceBinding.bind_voice`` 把 user_id 绑上去,
+    但 **node_id 不变**(保住已有的边)。
+
+    此时说话人节点 id ≠ ``person:spk_zhang``。若按 id 形态比对,
+    亲属边方向就归一错了 → 同一个关系在两条通路里两个方向
+    → 两条边并存。
+    """
+    from smartbutler.emotion.memory.graph.models import GraphNode
+
+    # 名字锚点形态,但已绑声纹
+    store.upsert_node(
+        GraphNode(
+            node_id="person:name:zhanghash",
+            name="张伟",
+            user_id="spk_zhang",
+            voice_bound=True,
+        )
+    )
+    # 妈妈节点
+    store.upsert_node(GraphNode(node_id="person:name:wang", name="王秀英"))
+
+    # LLM 抽图侧:「我 --IS_MOTHER_OF--> 王秀英」(说话人→别人)
+    res = _result([("spk_zhang", "IS_MOTHER_OF", "王秀英", "王秀英是我的母亲")])
+    await writer.write_task(task_id="t-n1", result=res, speaker="spk_zhang")
+
+    # 归一后必须**存成**「王秀英 --IS_MOTHER_OF--> 张伟」
+    #
+    # ⚠️ 不能用 ``find_edges_by_pair`` 判方向 —— 它是**无向**的
+    # (对称关系两个方向都要查)。必须看边自己的 source_id/target_id。
+    wang = store.find_nodes_by_name("王秀英")[0]
+    zhang = "person:name:zhanghash"
+    edges = store.find_edges_by_pair(wang.node_id, zhang)
+    assert len(edges) == 1, (
+        f"母亲边数量不对(应为 1): "
+        f"{[(e.source_id, e.relation_type, e.target_id) for e in edges]}"
+    )
+    edge = edges[0]
+    assert edge.relation_type == "IS_MOTHER_OF"
+    assert edge.source_id == wang.node_id, (
+        f"母亲边方向没归一: 存成了 "
+        f"{edge.source_id} --{edge.relation_type}--> {edge.target_id}, "
+        "应该是「王秀英 --IS_MOTHER_OF--> 张伟」"
+    )
+    assert edge.target_id == zhang

@@ -535,6 +535,13 @@ async def _build_memory_system(llm: object, speaker_registry: object) -> object 
             settings,
             llm=llm,
             name_resolver=_resolve,
+            # 🆕 2026-12-03:把声纹档案库传进去,激活 PersonResolver 的
+            # **路径 A(声纹档案命中)**。
+            #
+            # 效果:对话里提到"张伟"时,若张伟已录声纹,解析到
+            # ``person:spk_xxx``(复用他的节点和边),而不是按名字
+            # 新建一个 ``person:name:<hash("张伟")>`` 和他分裂。
+            speaker_registry=speaker_registry,
         )
         return system
     except Exception as e:  # noqa: BLE001

@@ -1,4 +1,7 @@
-"""ContradictionResolver 单元测试(Phase 9 Step 3.5 —— 矛盾消解)。"""
+"""ContradictionResolver 单元测试(Phase 9 Step 3.5 —— 矛盾消解)。
+
+⚠️ 2026-12-03:mock 对象已抽到 ``graph_fixtures.py``(共享)。
+"""
 from __future__ import annotations
 
 import json
@@ -20,32 +23,7 @@ from smartbutler.emotion.memory.graph.contradiction import (
 )
 from smartbutler.emotion.memory.graph.models import GraphEdge, make_edge_id
 from smartbutler.emotion.memory.graph.store import GraphStore
-
-
-class _FakeLLM:
-    def __init__(self, content: str = "", *, raise_exc: bool = False) -> None:
-        self.content = content
-        self.raise_exc = raise_exc
-        self.calls: list[list[Any]] = []
-
-    async def chat(self, messages: list[Any], **kw: Any) -> Any:
-        self.calls.append(messages)
-        if self.raise_exc:
-            raise RuntimeError("boom")
-
-        class _Resp:
-            def __init__(self, c: str) -> None:
-                self.content = c
-
-        return _Resp(self.content)
-
-
-class _FakeEmbedder:
-    def __init__(self, mapping: dict[str, list[float]]) -> None:
-        self._mapping = mapping
-
-    async def embed(self, text: str) -> list[float]:
-        return self._mapping.get(text, [0.0, 1.0])
+from tests.unit.emotion.memory.graph_fixtures import FakeEmbedder, FakeLLM
 
 
 @pytest.fixture
@@ -142,7 +120,7 @@ async def test_resolve_returns_new_when_no_existing(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_slow_path_merges_semantically_same(store: GraphStore):
     """⚠️ 慢路径:语义相近 → 合并。"""
-    embedder = _FakeEmbedder({
+    embedder = FakeEmbedder({
         "张女士是我朋友": [1.0, 0.0],
         "张女士是我的好朋友": [0.99, 0.01],
     })
@@ -164,7 +142,7 @@ async def test_resolve_slow_path_merges_semantically_same(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_slow_path_skips_different_predicate(store: GraphStore):
     """不同谓词不走慢路径。"""
-    embedder = _FakeEmbedder({
+    embedder = FakeEmbedder({
         "张女士是我朋友": [1.0, 0.0],
         "张女士是我的好朋友": [0.99, 0.01],
     })
@@ -186,7 +164,7 @@ async def test_resolve_slow_path_skips_different_predicate(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_invalidates_contradicted_edge(store: GraphStore):
     """⚠️ 矛盾 → 旧边失效(加时间戳,绝不 DELETE)。"""
-    llm = _FakeLLM(json.dumps({
+    llm = FakeLLM(json.dumps({
         "contradicts": True, "reason": "新关系否定了旧关系",
     }))
     resolver = ContradictionResolver(store=store, llm=llm)
@@ -216,7 +194,7 @@ async def test_resolve_invalidates_contradicted_edge(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_keeps_non_contradicted_edges(store: GraphStore):
     """不矛盾 → 两条边共存(关系演进)。"""
-    llm = _FakeLLM(json.dumps({"contradicts": False, "reason": "关系演进"}))
+    llm = FakeLLM(json.dumps({"contradicts": False, "reason": "关系演进"}))
     resolver = ContradictionResolver(store=store, llm=llm)
     old = _edge("person:a", "person:b", "IS_FRIEND_OF", "张女士是我朋友")
     store.upsert_edge(old)
@@ -234,7 +212,7 @@ async def test_resolve_keeps_non_contradicted_edges(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_llm_failure_keeps_edge(store: GraphStore):
     """LLM 报错 → 不失效(保守:宁可两条边共存,不要误杀历史)。"""
-    resolver = ContradictionResolver(store=store, llm=_FakeLLM(raise_exc=True))
+    resolver = ContradictionResolver(store=store, llm=FakeLLM(raise_exc=True))
     old = _edge("person:a", "person:b", "IS_FRIEND_OF", "张女士是我朋友")
     store.upsert_edge(old)
 
@@ -250,7 +228,7 @@ async def test_resolve_llm_failure_keeps_edge(store: GraphStore):
 @pytest.mark.asyncio
 async def test_resolve_different_predicate_not_judged(store: GraphStore):
     """不同谓词不做矛盾判定。"""
-    llm = _FakeLLM(json.dumps({"contradicts": True, "reason": "x"}))
+    llm = FakeLLM(json.dumps({"contradicts": True, "reason": "x"}))
     resolver = ContradictionResolver(store=store, llm=llm)
     old = _edge("person:a", "person:b", "IS_FRIEND_OF", "张女士是我朋友")
     store.upsert_edge(old)

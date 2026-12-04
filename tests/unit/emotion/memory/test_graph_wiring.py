@@ -18,6 +18,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from smartbutler.emotion.memory.wiring import MemorySystem, build_memory_system
+from tests.unit.emotion.memory.graph_fixtures import FakeProfile, FakeRegistry
 
 
 class _FakeSettings:
@@ -170,6 +171,70 @@ async def test_graph_enabled_injects_tool_dependencies(tmp_path: Path) -> None:
         assert tool_mod._writer is not None
     finally:
         await sys_.stop()
+        tool_mod.clear_graph_dependencies()
+
+
+@pytest.mark.asyncio
+async def test_graph_resolver_gets_speaker_registry(tmp_path: Path) -> None:
+    """🆕 2026-12-03:装配时要把声纹档案库传给 PersonResolver。
+
+    ⚠️ 这条链路曾经是断的:``PersonResolver(store=...)`` 没传 registry,
+    于是**路径 A(声纹档案命中)整个失效** —— 对话里提到"张伟",
+    即使张伟已经录了声纹,也解析不到 ``person:spk_xxx``,
+    只会按名字新建一个 ``person:name:<hash("张伟")>``,和真身分裂成
+    两个张伟(边也不连在一起)。
+
+    这条测试就是防它再断一次。
+    """
+    settings = _FakeSettings()
+    settings.graph_enabled = True
+    registry = FakeRegistry({"张伟": FakeProfile("spk_a3f9", "张伟")})
+
+    sys_ = await build_memory_system(
+        settings,
+        llm=None,
+        data_dir=tmp_path / "memory",
+        qdrant_path=tmp_path / "qdrant",
+        qdrant_collection="test_graph_wiring",
+        speaker_registry=registry,
+    )
+    try:
+        assert sys_.graph_store is not None
+        # registry 真的到位了
+        assert sys_.graph_store is not None
+        from smartbutler.capabilities.tools.graph import resolve_person as tool_mod
+
+        assert tool_mod._resolver is not None
+        # 解析"张伟" → 声纹锚定节点(而不是新建名字哈希节点)
+        node = await tool_mod._resolver.resolve("张伟")
+        assert node is not None
+        assert node.node_id == "person:spk_a3f9"
+        assert node.user_id == "spk_a3f9"
+        assert node.voice_bound is True
+    finally:
+        await sys_.stop()
+        from smartbutler.capabilities.tools.graph import resolve_person as tool_mod
+
+        tool_mod.clear_graph_dependencies()
+
+
+@pytest.mark.asyncio
+async def test_graph_resolver_without_registry_falls_back(tmp_path: Path) -> None:
+    """🆕 不传 registry → 降级到名字锚点(不能崩)。"""
+    settings = _FakeSettings()
+    settings.graph_enabled = True
+    sys_ = await _build(settings, tmp_path)
+    try:
+        from smartbutler.capabilities.tools.graph import resolve_person as tool_mod
+
+        node = await tool_mod._resolver.resolve("张伟")
+        assert node is not None
+        assert node.node_id.startswith("person:name:")
+        assert node.user_id is None
+    finally:
+        await sys_.stop()
+        from smartbutler.capabilities.tools.graph import resolve_person as tool_mod
+
         tool_mod.clear_graph_dependencies()
 
 

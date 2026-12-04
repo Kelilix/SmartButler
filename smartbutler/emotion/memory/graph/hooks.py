@@ -134,13 +134,20 @@ class GraphExtractHook:
                 logger.debug("graph_extract.empty_input task_id=%s", task_id)
                 return
 
-            result = await self._extractor.extract(facts=facts, messages=messages)
+            # 🆕 先算出说话人 —— 要传给 extractor 把"我"换成本人,
+            # 免得建出 ``person:name:<hash("我")>`` 的流动节点。
+            speaker = facts[0][0] if facts else ""
+
+            result = await self._extractor.extract(
+                facts=facts,
+                messages=messages,
+                speaker=speaker,
+            )
             if result.is_empty:
                 self._skipped_count += 1
                 logger.debug("graph_extract.empty_result task_id=%s", task_id)
                 return
 
-            speaker = facts[0][0] if facts else ""
             node_count, edge_count = await self._writer.write_task(
                 task_id=task_id,
                 result=result,
