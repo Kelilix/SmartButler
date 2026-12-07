@@ -47,6 +47,14 @@ from typing import TYPE_CHECKING, Any
 
 from smartbutler.capabilities.tools.decorator import register_tool
 from smartbutler.capabilities.tools.types import ToolScope
+from smartbutler.context.speaker_context import (
+    get_current_speaker,
+    get_current_utterance,
+)
+from smartbutler.emotion.memory.graph.models import (
+    DEFAULT_EDGE_TYPE,
+    all_edge_types,
+)
 from smartbutler.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -103,12 +111,17 @@ def clear_graph_dependencies() -> None:
         "登记或查询一个人,并建立人与人之间的关系。\n"
         "场景:用户提到某个人(如'我妈''我同事李雷'),"
         "当需要建立人际关系、或系统不知道这个人是谁时调用。\n"
+        "⚠️ **只登记用户「说出」的人** —— 如果用户是在**问**"
+        "(如'我认识的人里有个叫陈磊的吗'),**不要调用**本工具:"
+        "问句不构成事实,登记了图里就会多出一个用户从没提过的人。\n"
         "参数:\n"
         "  display_name      —— 对方的名字(必填)。⚠️ **必须是另一个人**——"
         "不能传'我'/'本人'这类自称(说话人自己的关系不需要登记)\n"
         "  relation_type     —— 关系类型(必填),如 IS_MOTHER_OF / IS_FRIEND_OF / "
         "WORKS_WITH / IS_FATHER_OF / IS_COLLEAGUE_OF / KNOWS\n"
-        "  speaker           —— 说话人的 user_id(从上下文取,必填)\n"
+        "  speaker           —— 说话人的 user_id(从上下文取,必填)。"
+        "⚠️ **这个参数由系统自动填写,你传什么都不影响结果** —— "
+        "系统以当前对话的真实说话人为准\n"
         "  candidate_node_id —— 可选。**第二轮确认时传**:用户已确认是哪一个候选人\n"
         "返回值 status=needs_confirmation 表示图里已有同名的人,"
         "请把 candidates 里的描述转述给用户听(如'是不是这个人:张伟,我的同事?'),"
@@ -153,6 +166,57 @@ async def resolve_person(
     if not rel:
         return {"status": "error", "message": "relation_type 不能为空"}
 
+    # 🆕 2026-12-07 —— **谓词白名单校验**。
+    #
+    # 实测缺陷(黄金用例 node_attributes):
+    #   用户说"我女儿张小天今年8岁"
+    #     → LLM 调 resolve_person(display_name="张小天",
+    #                              relation_type="IS_DAUGHTER_OF")   ← 词表外
+    #     → 图里建出 ``我 --IS_DAUGHTER_OF--> 张小天``
+    #
+    # 为什么这是**真 bug**:
+    #
+    # 1. **词表外的谓词会让同一关系出现两条边** ——
+    #    LLM 抽图那条是 ``张小天 --IS_CHILD_OF--> 我``(词表内,方向正确)
+    #    tool 这条是 ``我 --IS_DAUGHTER_OF--> 张小天``(词表外,方向相反)
+    #    → 两条边**同时活跃** → 召回重复、summary 重复
+    #
+    # 2. **反向亲属谓词读起来是错的** ——
+    #    ``IS_DAUGHTER_OF`` 读作"我是张小天的女儿",但实际语义是
+    #    "张小天是我的女儿"。LLM 自己造的谓词,方向语义不受控。
+    #
+    # 3. 词表外的谓词**没有归一逻辑** —— `_canonical_direction` 只认
+    #    白名单里的亲属谓词,所以方向不会被纠正。
+    #
+    # 处理:降级成 ``RELATES_TO``(保留关系,不丢信息),
+    # 而不是直接报错 —— tool 已经建了节点,报错会留下半成品。
+    if rel not in all_edge_types():
+        logger.info(
+            "resolve_person.degrade_predicate %s → %s", rel, DEFAULT_EDGE_TYPE,
+        )
+        rel = DEFAULT_EDGE_TYPE
+
+    # 🆕 2026-12-05: **说话人以运行时上下文为准**,不信 LLM 传进来的。
+    #
+    # `speaker` 是**客观事实**(声纹识别出的 user_id),不是模型能推断的东西。
+    # 实测踩到的真实缺陷(多人场景黄金用例):
+    #   男主人说"我同事张伟是后端工程师"
+    #     → LLM 调 resolve_person(..., speaker="u_female")  ← **传错了**
+    #   结果图里多出一条假边:张伟 --IS_COLLEAGUE_OF--> 李女士
+    #   后果:女主人问"我同事是谁",管家答"您的同事是张伟" —— 串台。
+    #
+    # 有运行时上下文 → 用它(客观、不会错)。
+    # 没有(单测 / 非对话场景)→ 退回 LLM 传的值(老行为)。
+    ctx_speaker = get_current_speaker()
+    if ctx_speaker:
+        if ctx_speaker != speaker:
+            logger.warning(
+                "resolve_person.speaker_override llm_speaker=%s ctx_speaker=%s "
+                "—— 以运行时上下文为准",
+                speaker, ctx_speaker,
+            )
+        speaker = ctx_speaker
+
     if not speaker:
         return {"status": "error", "message": "speaker 不能为空"}
 
@@ -176,6 +240,28 @@ async def resolve_person(
             "message": (
                 f"display_name 不能是说话人自己({name!r})—— "
                 "请传对方(另一个人)的名字"
+            ),
+        }
+
+    # 🆕 2026-12-06:**问句不产生事实** —— 门槛与 ``enroll_speaker`` 的
+    # ``confirm`` 硬门槛同级(宁可漏登记,不可登记不存在的人)。
+    #
+    # 实测:用户问"我认识的人里有个叫陈磊的吗" → LLM 调本工具登记陈磊
+    # → 图里多了一个用户从没提过的人。
+    #
+    # ⚠️ 问句里**提到**某人 ≠ 用户**说**了某人。
+    utterance = get_current_utterance()
+    if _is_question_utterance(utterance):
+        logger.warning(
+            "resolve_person.reject_question utterance=%r display_name=%s",
+            utterance[:60], name,
+        )
+        return {
+            "status": "error",
+            "message": (
+                "当前这句话是疑问句,不构成人物事实登记—— "
+                "只有用户**明确说出**某人及其关系时才登记。"
+                "请直接回答用户的问题,不要登记人物。"
             ),
         }
 
@@ -328,6 +414,46 @@ def _is_self_reference(name: str, speaker: str) -> bool:
     if name in _SELF_REFERENCE_NAMES:
         return True
     return bool(speaker) and name == speaker.strip()
+
+
+#: 中文疑问标记(与 ``extractor._QUESTION_MARKERS`` 保持一致)
+_QUESTION_MARKERS = ("吗", "呢", "?", "？")
+
+
+def _is_question_utterance(text: str) -> bool:
+    """判断当前这句话是不是**问句**。
+
+    🆕 2026-12-06:实测真实缺陷(黄金用例 person_identification)
+
+        用户问:"我认识的人里有个叫陈磊的吗"
+        → LLM 调 resolve_person(display_name="陈磊", relation_type="KNOWS")
+        → 图里多了一个**用户从没提过**的人:
+
+            节点:陈磊 (summary 为空)
+            边:  陈磊 --KNOWS--> 我, task_ids=[]
+
+        用户只是**问**,不是**说** —— 问句不产生事实。
+
+    ⚠️ 这道门槛必须在**代码**侧,不能只靠 prompt:
+    LLM 会"顺手"把问句里提到的人登记进去(它觉得"用户提到了陈磊"),
+    prompt 约束不住。
+
+    判据与 ``extractor._is_question_fact`` 一致(句尾疑问标记)。
+
+    Args:
+        text: 当前话语原文。
+
+    Returns:
+        True = 这是问句,不该产生人物登记。
+    """
+    if not text:
+        return False
+    body = text.strip().rstrip("。.!！;；")
+    if not body:
+        return False
+    if body[-1] in ("?", "？"):
+        return True
+    return body.endswith(("吗", "呢"))
 
 
 async def _voice_display_name(user_id: str) -> str:

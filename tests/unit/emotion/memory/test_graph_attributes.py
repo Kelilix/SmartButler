@@ -400,3 +400,61 @@ async def test_facade_renders_attribute_block(tmp_path: Path):
     assert "人物属性" in block
     assert "年龄=55" in block
     assert "所在城市=上海" in block
+
+
+@pytest.mark.asyncio
+async def test_facade_attribute_does_not_leak_across_users(tmp_path: Path):
+    """⭐⭐ 属性**不能串台** —— 别人的属性不能被渲染出来。
+
+    实测真实缺陷(黄金用例 node_attributes):
+        u_main 说"我今年55岁"     → person:u_main 有 age=55
+        u_female 问"我今年多大了" → 管家答"您今年五十有五" ❌
+
+    根因:属性渲染时**没有过滤**别的说话人的节点,
+    召回边带进来的端点直接渲染了。
+    """
+    from smartbutler.emotion.memory.facade import MemoryFacade
+
+    store = GraphStore(tmp_path / "g.db")
+    # u_main 的节点:带 age=55
+    store.upsert_node(GraphNode(
+        node_id="person:u_main", name="主人", user_id="u_main", voice_bound=True,
+        attributes={
+            "age": NodeAttribute(value="55", updated_at="2026-12-07T00:00:00+00:00"),
+        },
+    ))
+    # u_female 的节点:无属性
+    store.upsert_node(GraphNode(
+        node_id="person:u_female", name="李女士", user_id="u_female", voice_bound=True,
+    ))
+    # u_main → 张伟 的边(u_female 召回时可能带进来)
+    from smartbutler.emotion.memory.graph.models import GraphEdge
+
+    store.upsert_edge(GraphEdge(
+        edge_id="e1",
+        source_id="person:name:zw",
+        target_id="person:u_main",
+        relation_type="IS_COLLEAGUE_OF",
+        fact="张伟是主人同事",
+        speaker="u_main",
+        created_at="2026-12-07T00:00:00+00:00",
+        task_ids=["t1"],
+    ))
+
+    facade = MemoryFacade.__new__(MemoryFacade)
+    facade._graph_store = store
+    facade._graph_max_edges = 20
+
+    class _Ctx:
+        user_id = "u_female"
+
+    # u_female 问"我今年多大了" → 不能出现 55
+    block = facade._render_graph_block("我今年多大了", ctx=_Ctx())
+    assert "55" not in block, f"属性串台了: {block}"
+
+    # 但 u_main 自己问 → 必须能答出
+    class _CtxMain:
+        user_id = "u_main"
+
+    block2 = facade._render_graph_block("我今年多大了", ctx=_CtxMain())
+    assert "年龄=55" in block2

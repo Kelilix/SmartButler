@@ -75,6 +75,90 @@ async def test_resolve_person_validates_params(store: GraphStore):
 
 
 # ---------------------------------------------------------------------------
+# 问句门槛 —— 🆕 2026-12-06
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_resolve_person_rejects_question_utterance(store: GraphStore):
+    """🆕 2026-12-06:问句触发的登记 → 拒绝,不入图。
+
+    实测真实缺陷(黄金用例 person_identification):
+        用户问:"我认识的人里有个叫陈磊的吗"
+        → LLM 调 resolve_person(display_name="陈磊", relation_type="KNOWS")
+        → 图里多了一个**用户从没提过**的人:
+
+            节点:陈磊 (summary 为空)
+            边:  陈磊 --KNOWS--> 我, task_ids=[]
+
+    用户只是**问**,不是**说** —— 问句不产生事实。
+    这道门槛必须在代码侧(和 ``enroll_speaker`` 的 ``confirm`` 同级),
+    因为 prompt 约束不住 LLM。
+    """
+    from smartbutler.context.speaker_context import (
+        reset_current_utterance,
+        set_current_utterance,
+    )
+
+    token = set_current_utterance("我认识的人里有个叫陈磊的吗")
+    try:
+        result = await resolve_person(
+            display_name="陈磊", relation_type="KNOWS", speaker="u1"
+        )
+    finally:
+        reset_current_utterance(token)
+
+    assert result["status"] == "error"
+    assert "疑问句" in result["message"]
+    # 图里不能有任何陈磊节点/边
+    assert store.find_nodes_by_name("陈磊") == []
+    assert store.stats()["edges"] == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_person_allows_statement_utterance(store: GraphStore):
+    """回归:陈述句 → 正常登记(门槛不能误伤)。"""
+    from smartbutler.context.speaker_context import (
+        reset_current_utterance,
+        set_current_utterance,
+    )
+
+    token = set_current_utterance("我同事张伟帮我review了方案")
+    try:
+        result = await resolve_person(
+            display_name="张伟", relation_type="IS_COLLEAGUE_OF", speaker="u1"
+        )
+    finally:
+        reset_current_utterance(token)
+
+    assert result["status"] == "ok"
+    assert store.stats()["edges"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_person_allows_statement_ending_with_ma(store: GraphStore):
+    """⚠️ "吗"在**句中**不等于问句 —— 门槛不能误伤。
+
+    "张伟帮我review了方案吗(我没听清)"这种句子虽然含"吗",
+    但它不是疑问句(句尾不是问号/吗/呢)。
+    """
+    from smartbutler.context.speaker_context import (
+        reset_current_utterance,
+        set_current_utterance,
+    )
+
+    token = set_current_utterance("张伟帮我review了方案,我没听清")
+    try:
+        result = await resolve_person(
+            display_name="张伟", relation_type="IS_COLLEAGUE_OF", speaker="u1"
+        )
+    finally:
+        reset_current_utterance(token)
+
+    assert result["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
 # 第一轮:新建
 # ---------------------------------------------------------------------------
 
@@ -142,6 +226,50 @@ async def test_resolve_person_fact_unknown_relation_has_no_constant(store: Graph
     edges = store.find_edges_by_pair("person:u1", target)
     assert len(edges) == 1
     assert "SOME_UNKNOWN_REL" not in edges[0].fact
+
+
+@pytest.mark.asyncio
+async def test_resolve_person_degrades_unknown_predicate(store: GraphStore):
+    """🆕 2026-12-07:词表外的谓词 → 降级 ``RELATES_TO``。
+
+    实测真实缺陷(黄金用例 node_attributes):
+        用户说"我女儿张小天今年8岁"
+          → LLM 调 resolve_person(display_name="张小天",
+                                   relation_type="IS_DAUGHTER_OF")   ← 词表外
+          → 图里建出 ``我 --IS_DAUGHTER_OF--> 张小天``
+
+    为什么是**真 bug**(不是"多一条边"那么简单):
+
+    1. **同一关系两条边** —— LLM 抽图那条是
+       ``张小天 --IS_CHILD_OF--> 我``(词表内,方向正确)
+       tool 这条是 ``我 --IS_DAUGHTER_OF--> 张小天``(词表外,方向相反)
+       → 两条边**同时活跃** → 召回重复、summary 重复
+
+    2. **反向亲属谓词读起来是错的** —— ``IS_DAUGHTER_OF``
+       读作"我是张小天的女儿",但实际语义是"张小天是我的女儿"
+
+    3. **词表外没有归一逻辑** —— ``_canonical_direction`` 只认
+       白名单里的亲属谓词,所以方向不会被纠正
+    """
+    await resolve_person(
+        display_name="张小天", relation_type="IS_DAUGHTER_OF", speaker="u1"
+    )
+    target = store.find_nodes_by_name("张小天")[0].node_id
+    edges = store.find_edges_by_pair("person:u1", target)
+    assert len(edges) == 1
+    assert edges[0].relation_type == "RELATES_TO"
+
+
+@pytest.mark.asyncio
+async def test_resolve_person_keeps_whitelisted_predicate(store: GraphStore):
+    """回归 —— 词表内的谓词不受影响。"""
+    await resolve_person(
+        display_name="张小天", relation_type="IS_CHILD_OF", speaker="u1"
+    )
+    target = store.find_nodes_by_name("张小天")[0].node_id
+    edges = store.find_edges_by_pair("person:u1", target)
+    assert len(edges) == 1
+    assert edges[0].relation_type == "IS_CHILD_OF"
 
 
 @pytest.mark.asyncio

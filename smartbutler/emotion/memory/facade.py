@@ -200,6 +200,54 @@ def _strip_raw_user_prefix(content: str) -> str:
     return _RAW_USER_PREFIX_RE.sub("", content).strip()
 
 
+#: 🆕 2026-12-07 —— "我"后面跟这些开头时,**不能**补"的"。
+#:
+#: 补"的"只对**名词/定语**成立("我同事" → "张先生的同事")。
+#: 动词、副词、形容词、代词前面补"的"会语法崩:
+#:     "我今年55岁"  → "主人的今年55岁"   ❌
+#:     "我住在上海"  → "主人的住在上海"   ❌
+#:     "我喜欢钓鱼"  → "主人的喜欢钓鱼"   ❌
+#:
+#: 语法崩了不只是难看 —— 实测(黄金用例 node_attributes):
+#:     召回块: "- **[主人 说]** 主人的今年55岁了,住在上海。"
+#:     → LLM 读着别扭,就顺着"您"答了
+#:     → "女士,您今年五十五岁"  ← 归属错了
+#:
+#: 所以这里列**不能补"的"的开头**(动词/副词/形容词/数量词)。
+#: 剩下的默认补 —— 宁可偶尔多一个"的",也不要语法崩(实测崩了就串台)。
+_NON_NOUN_LIKE_HEADS = (
+    # 数量/时间(后接量词或数字)
+    "今年", "明年", "去年", "刚才", "现在", "马上", "已经", "曾经", "以前",
+    "从小", "今年", "今年", "几岁", "多大", "多少",
+    # 动词
+    "住", "在", "叫", "是", "有", "没有", "去", "来", "回", "走", "说",
+    "看", "想", "要", "会", "能", "可以", "应该", "喜欢", "讨厌", "觉得",
+    "认识", "知道", "记", "忘", "用", "做", "吃", "喝", "买", "卖", "学",
+    "工作", "上班", "下班", "开会", "出差", "旅行", "结婚", "离婚",
+    # 代词/量词
+    "他", "她", "它", "们", "自己", "这", "那", "个", "位", "只", "条",
+    # 副词
+    "很", "太", "最", "挺", "比较", "特别", "非常", "不", "没",
+)
+
+
+def _starts_with_noun_like(text: str) -> bool:
+    """判断 "我" 后面是不是**名词/定语**(该补"的")。
+
+    Args:
+        text: "我"后面的部分(如 "今年55岁了" / "同事张伟是…")。
+
+    Returns:
+        True = 该补"的";False = 不该补(动词/副词等)。
+    """
+    if not text:
+        return False
+    for head in _NON_NOUN_LIKE_HEADS:
+        if text.startswith(head):
+            return False
+    return True
+
+
 def _extract_user_id_from_hit(hit: dict[str, Any]) -> str:
     """从 recall hit 中提取 user_id。
 
@@ -781,13 +829,31 @@ class MemoryFacade:
                     speaker_node_id = speaker_node.node_id
 
             # 候选节点:召回边涉及的 + 说话人自己 + query 点名的
+            #
+            # ⚠️ **必须过滤掉别的说话人的节点** ——
+            # 否则 u_female 问"我今年多大了"时,
+            # 会把 u_main 的 age=55 渲染出来 → **属性串台**。
+            #
+            # 实测(2026-12-07 黄金用例 node_attributes):
+            #   u_main 说"我今年55岁" → person:u_main 有 age=55
+            #   u_female 问"我今年多大了" → 管家答"您今年五十有五" ❌
+            #
+            # 判据和 ``_collect_graph_edges`` 路径 2 一致:
+            # 节点带 user_id 且**不是当前说话人** → 别人的 → 跳过。
             node_ids: list[str] = []
             seen_ids: set[str] = set()
 
             def _push(nid: str) -> None:
-                if nid and nid not in seen_ids:
-                    seen_ids.add(nid)
-                    node_ids.append(nid)
+                if not nid or nid in seen_ids:
+                    return
+                node = self._graph_store.get_node(nid)
+                if node is None:
+                    return
+                # ⚠️ 别人的节点 → 跳过
+                if node.user_id and node.user_id != user_id:
+                    return
+                seen_ids.add(nid)
+                node_ids.append(nid)
 
             for e in edges or []:
                 _push(e.source_id)
@@ -817,7 +883,19 @@ class MemoryFacade:
 
             if not lines:
                 return ""
-            return "### 人物属性\n" + "\n".join(lines)
+            header = "### 人物属性"
+            # ⚠️ **全局记忆下的归属提示**(2026-12-07)
+            #
+            # 记忆池是全局的 —— u_female 问"我今年多大了"时,
+            # 长期召回会带出 u_main 的原文"我今年55岁了"。
+            # LLM 看到第一人称原文**容易误解成在问提问者**。
+            #
+            # 所以这里明确标注"这是谁的属性",让 LLM 能做归属判断:
+            #     - 主人: 年龄=55
+            # 而不是让它自己去猜"主人"是谁。
+            if speaker_node is not None and speaker_node.name:
+                header += f"(以下为「{speaker_node.name}」及其他人的属性)"
+            return header + "\n" + "\n".join(lines)
         except Exception as e:  # noqa: BLE001
             logger.warning("facade.graph_attribute_block_failed: %s", e)
             return ""
@@ -1036,9 +1114,38 @@ class MemoryFacade:
                     out.append(f"\n**以下是【{my_name}】自己说过的:**")
                     out.append(mine_block)
                 if others_block:
-                    out.append(
-                        "\n**以下是别人说的(不是当前用户的,仅作背景参考):**"
-                    )
+                    # 🆕 2026-12-07:当前用户**自己没说过任何话**时,
+                    # 别人说的那一段必须**明确点名**是谁说的。
+                    #
+                    # 实测真实缺陷(黄金用例 node_attributes):
+                    #   u_main 说"我今年55岁了"
+                    #   u_female 问"我今年多大了"  ← 她自己没说过任何话
+                    #   → "我的"那一段是空的 → LLM 只看到一段
+                    #     "我今年55岁了" → 以为那是提问者说的
+                    #   → 答"您今年五十五岁。这是您先前亲口告诉我的" ❌
+                    #
+                    # 修法:把每个人的名字点出来,而不是只写"别人说的"。
+                    # LLM 看到"【主人 说】我今年55岁了"就不会当成女士说的。
+                    if mine_block:
+                        out.append(
+                            "\n**以下是别人说的(不是当前用户的,仅作背景参考):**"
+                        )
+                    else:
+                        names = sorted(
+                            {
+                                self._display_name(p)
+                                for p in {
+                                    _extract_user_id_from_hit(h) or "某人"
+                                    for h in others
+                                }
+                            }
+                        )
+                        who = "、".join(n for n in names if n)
+                        who = f"【{who}】" if who else ""
+                        out.append(
+                            f"\n**以下是{who}说的(当前用户自己没说过这些,"
+                            "仅作背景参考):**"
+                        )
                     out.append(others_block)
                 return "\n".join(out)
 
@@ -1225,10 +1332,25 @@ class MemoryFacade:
             return f"{name}的{out[2:]}"
         # "我同事张伟" → "张先生的同事张伟"
         # ("我" 后面直接跟名词时补"的",读起来才自然)
+        #
+        # 🆕 2026-12-07:**动词/副词前不能补"的"** ——
+        #   "我今年55岁" → "主人**的**今年55岁"  ← 语法崩了
+        #   "我住在上海" → "主人**的**住在上海"  ← 语法崩了
+        #
+        # 语法崩了不只是难看 —— 实测(黄金用例 node_attributes):
+        #   u_female 问"我今年多大了" → 召回块渲染成
+        #     "- **[主人 说]** 主人的今年55岁了,住在上海。"
+        #   → LLM 读着别扭,就顺着"您"答了
+        #     "女士,您今年五十五岁"  ← 归属错了
+        #
+        # 所以只在"我"后面是**名词/定语**时才补"的"。
+        # 判断:动词/副词/形容词开头的常见开头 → 不补。
         if out.startswith("我"):
-            return f"{name}的{out[1:]}"
+            rest = out[1:]
+            if _starts_with_noun_like(rest):
+                return f"{name}的{rest}"
+            return f"{name}{rest}"
         return out
-
     @staticmethod
     def _render_time_hint(
         hit: dict[str, Any],
