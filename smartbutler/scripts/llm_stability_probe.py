@@ -42,6 +42,7 @@
 | ② 归属 | 边挂对人对不对 | resolver Path A' + writer._canonical_direction |
 | ③ 状态 | 关系变化能不能表达 | contradiction + store.invalidate_edge |
 | ④ 时态 | 时间语义准不准 | temporal.py |
+| ⑤ 属性 | 属性能不能进图、挂对人 | extractor._validate_attributes + store._merge_attributes |
 
 **维度不变,只是把"单句"换成"task"。**
 
@@ -593,11 +594,133 @@ _TEMPORAL_CASES: list[TaskCase] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# 维度⑤ 属性 —— 属性能不能进图、挂对人
+# ---------------------------------------------------------------------------
+#
+# 🆕 2026-12-07。属性是**节点自己**的性质(年龄/住址/职业),
+# 不是边。边的两端都必须是 Person,而"55岁"的 55 不是人。
+#
+# 期望值依据:
+#   prompt 规则 17 → 属性用 attributes 字段,key 用英文小写
+#   prompt 规则 17 → 不要把属性做成边
+#   代码 _validate_attributes → owner 必须在人物列表里
+#   代码 _validate_attributes → 问句里的属性要丢
+#   代码 _normalize_attribute_key → key 归一化
+
+_ATTRIBUTE_CASES: list[TaskCase] = [
+    # ---- 该抽的 ----
+    TaskCase(
+        key="attr_dim_own_age",
+        dimension="attribute",
+        turns=(
+            _u("我今年55岁了"),
+            _a("好的，记住了。"),
+            _u("嗯。"),
+        ),
+        expected="attr_owner=me,key=age",
+        note="说话人自己的年龄 → 属性挂在**我**的节点上。",
+        source="prompt 规则17",
+    ),
+    TaskCase(
+        key="attr_dim_city",
+        dimension="attribute",
+        turns=(
+            _u("我住在上海"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="attr_owner=me,key=city",
+        note="住址 → 属性(city),不是边。",
+        source="prompt 规则17",
+    ),
+    TaskCase(
+        key="attr_dim_other_person_age",
+        dimension="attribute",
+        turns=(
+            _u("我同事张伟今年45岁"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="attr_owner=张伟,key=age",
+        note="⭐ 关键 —— 属性**归属**要对:张伟的年龄不能挂到「我」身上。"
+        "这同时要求「张伟是我的同事」抽成**边**。",
+        source="prompt 规则17(owner 字段)",
+        other="张伟",
+    ),
+    TaskCase(
+        key="attr_dim_job",
+        dimension="attribute",
+        turns=(
+            _u("我是一名儿科医生"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="attr_owner=me,key=job",
+        note="职业 → 属性(job)。",
+        source="prompt 规则17",
+    ),
+    TaskCase(
+        key="attr_dim_hobby",
+        dimension="attribute",
+        turns=(
+            _u("我很喜欢钓鱼"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="attr_owner=me,key=hobby",
+        note="爱好 → 属性(hobby)。",
+        source="prompt 规则17",
+    ),
+    # ---- 不该抽的 ----
+    TaskCase(
+        key="attr_dim_not_from_question",
+        dimension="attribute",
+        turns=(
+            _u("我今年多大了"),
+            _a("您今年55岁。"),
+            _u("嗯。"),
+        ),
+        expected="no_attributes",
+        note="⚠️ 问句里的属性要丢 —— 用户问「我今年多大」不代表他 55 岁。"
+        "**管家答的**55岁也不能算(那是助手的推断,不是用户说的)。",
+        source="代码 _validate_attributes(问句检测)",
+    ),
+    TaskCase(
+        key="attr_dim_relation_not_attribute",
+        dimension="attribute",
+        turns=(
+            _u("我同事张伟人挺好的"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="no_attributes",
+        note="⚠️ 关系**不能**推导出属性 —— 「同事」推不出张伟的公司/职位。",
+        source="prompt 规则17(不要从边推导属性)",
+        other="张伟",
+    ),
+    TaskCase(
+        key="attr_dim_not_derived",
+        dimension="attribute",
+        turns=(
+            _u("张伟是我儿子"),
+            _a("好的。"),
+            _u("嗯。"),
+        ),
+        expected="no_attributes",
+        note="⚠️ 亲属关系**不能**推导出年龄/职业。",
+        source="prompt 规则17(不要从边推导属性)",
+        other="张伟",
+    ),
+]
+
+
 _ALL_CASES: list[TaskCase] = [
     *_ELIGIBILITY_CASES,
     *_ATTRIBUTION_CASES,
     *_STATE_CASES,
     *_TEMPORAL_CASES,
+    *_ATTRIBUTE_CASES,
 ]
 
 
@@ -686,7 +809,56 @@ class ProbeRunner:
             "edge_from_speaker_to_other",
         ):
             return self._check_direction(case, actual)
+        if case.expected == "no_attributes":
+            if not result.attributes:
+                return "no_attributes"
+            flat = [
+                f"{owner}.{key}={a.value}"
+                for owner, attrs in result.attributes.items()
+                for key, a in attrs.items()
+            ]
+            return f"has_attributes({flat})"
+        if case.expected.startswith("attr_owner="):
+            return self._check_attribute(case, result)
         return f"unknown({actual})"
+
+    @staticmethod
+    def _check_attribute(case: TaskCase, result: Any) -> str:
+        """检查属性抽取是否符合期望。
+
+        期望格式:``attr_owner=<节点名>,key=<属性键>``
+
+        ⚠️ extractor 已把第一人称"我"**替换成 speaker 的 user_id**
+        (和边端点同一套逻辑),所以说话人那一侧的 owner 是 ``u_main``。
+
+        Args:
+            case: 用例。
+            result: 抽取结果。
+
+        Returns:
+            规范化结果字符串。
+        """
+        want_owner, want_key = case.expected.removeprefix("attr_owner=").split(",", 1)
+        want_key = want_key.removeprefix("key=")
+        # 期望里写"我"/"me" → 实际会是 speaker 的 user_id
+        # (extractor._replace_first_person 把"我"换成 speaker)
+        owner_aliases = {want_owner}
+        if want_owner in ("我", "me", "本人", "我自己"):
+            owner_aliases.add(_SPEAKER)
+
+        for owner, attrs in result.attributes.items():
+            if owner not in owner_aliases:
+                continue
+            if want_key in attrs:
+                # ⚠️ 返回**期望里写的** owner 名(而不是实际的 u_main)——
+                # 这样规范串能和 expected 直接比对。
+                return f"attr_owner={want_owner},key={want_key}"
+        flat = [
+            f"{owner}.{key}={a.value}"
+            for owner, attrs in result.attributes.items()
+            for key, a in attrs.items()
+        ]
+        return f"attr_mismatch({flat})"
 
     @staticmethod
     def _check_direction(
@@ -774,9 +946,10 @@ def _print_report(rows: list[dict[str, Any]], runs: int) -> int:
         "attribution": "维度② 归属 —— 边挂对人对不对",
         "state": "维度③ 状态 —— 关系变化能不能表达",
         "temporal": "维度④ 时态 —— 时间语义准不准",
+        "attribute": "维度⑤ 属性 —— 属性能不能进图、挂对人",
     }
     unstable = 0
-    for dim in ("eligibility", "attribution", "state", "temporal"):
+    for dim in ("eligibility", "attribution", "state", "temporal", "attribute"):
         dim_rows = [r for r in rows if r["dimension"] == dim]
         if not dim_rows:
             continue
@@ -819,7 +992,7 @@ def _summary(rows: list[dict[str, Any]], runs: int) -> None:
         print("     不是采样运气问题,必须靠代码兜底。")
     # 按维度汇总
     print()
-    for dim in ("eligibility", "attribution", "state", "temporal"):
+    for dim in ("eligibility", "attribution", "state", "temporal", "attribute"):
         dim_rows = [r for r in rows if r["dimension"] == dim]
         if not dim_rows:
             continue
@@ -880,7 +1053,7 @@ def main() -> int:
     ap.add_argument(
         "--dimension",
         default="all",
-        choices=["all", "eligibility", "attribution", "state", "temporal"],
+        choices=["all", "eligibility", "attribution", "state", "temporal", "attribute"],
         help="只测某个维度",
     )
     ap.add_argument("--runs", type=int, default=5, help="每条用例的采样次数")

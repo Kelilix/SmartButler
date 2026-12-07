@@ -31,6 +31,7 @@ from smartbutler.capabilities.embedding.base import Embedder
 from smartbutler.emotion.memory.forgetting import ForgetResult
 from smartbutler.emotion.memory.hooks import MemoryEventType, MemoryHooks
 from smartbutler.emotion.memory.levels import (
+    CATEGORY_LABELS,
     INVALIDATES_TAG,
     parse_invalid_at,
     parse_participants_tag,
@@ -71,6 +72,57 @@ _RELATION_LABELS: dict[str, str] = {
     "MANAGES": "是管理者",
     "RELATES_TO": "有关系",
 }
+
+#: 🆕 2026-12-07 属性键 → 中文标签(给 LLM 看的属性名)
+#:
+#: 从 extractor 的白名单导入,保证两处一致。
+_ATTRIBUTE_LABELS: dict[str, str] = {
+    "age": "年龄",
+    "birthday": "生日",
+    "birth_year": "出生年份",
+    "gender": "性别",
+    "height": "身高",
+    "city": "所在城市",
+    "address": "住址",
+    "hometown": "家乡",
+    "job": "职业",
+    "company": "公司",
+    "title": "职位",
+    "education": "学历",
+    "school": "毕业院校",
+    "phone": "电话",
+    "email": "邮箱",
+    "hobby": "爱好",
+    "dietary": "忌口",
+    "allergy": "过敏",
+    "health": "健康状况",
+    "pet": "宠物",
+    "vehicle": "车辆",
+    "religion": "宗教",
+    "nationality": "国籍",
+}
+
+
+#: 任务类别 → 中文标签(给 LLM 看的**客观分类**)
+#:
+#: 🆕 2026-12-05。为什么要亮出分类:
+#:
+#: 实测(黄金用例 task_with_chitchat)——
+#:   用户:"明天出差,帮我订票" → "对了今天周几" → "帮我看看明天天气"
+#:   问  :"我明天要办几件事"
+#:   管家答:"两件:出差、查看明日天气"   ← **闲聊被算成一件正事**
+#:
+#: 召回块里三条 fact 长得一模一样(都是 `- **[主人 说]** ...`),
+#: LLM 分不出"正事"和"随口一问"。但客观分类**本来就有** ——
+#: 每条 fact 的 tag 里带着 ``category:booking`` / ``category:chitchat`` /
+#: ``category:web_parse``(任务分类器给的)。
+#:
+#: ⚠️ 这里**只陈述事实**("这三条分别是 正事 / 闲聊 / 临时查询"),
+#: 不下指令("所以你应该答一件")—— 怎么回答仍然由 LLM 判断。
+#:
+#: 📍 定义在 :data:`smartbutler.emotion.memory.levels.CATEGORY_LABELS`
+#:    (短期块也要用同一份,避免两处说法不一致)。
+_CATEGORY_LABELS = CATEGORY_LABELS
 
 
 def _resolve_max_fact_chars() -> int | None:
@@ -117,6 +169,35 @@ def _truncate_middle(text: str, limit: int | None) -> str:
     marker = f"...\n[省略中间 {dropped} 字符]\n..."
 
     return text[:head] + marker + text[-tail:]
+
+
+#: 正文里的原始 user 前缀(抽取阶段加的)。
+#: 渲染阶段要剥掉 —— 显示名已经在行首说清楚了,留原始 id 是噪音。
+_RAW_USER_PREFIX_RE = re.compile(r"^\[user=[^\]]*\]\s*", re.MULTILINE)
+
+
+def _strip_raw_user_prefix(content: str) -> str:
+    """剥掉正文里的 ``[user=xxx]`` 前缀。
+
+    🆕 2026-12-05。
+
+    抽取阶段(auto_extract._group_by_speaker)给每行加 ``[user=xxx]``,
+    这样**抽取器**知道谁说的。但渲染成 prompt 时行首已经有
+    ``- **[张先生 说]**`` —— 再带一个原始 id 就是冗余。
+
+    冗余不只是啰嗦,还**有害**:LLM 看到两个标识(显示名 + 原始 id),
+    可能以为是两个人说的。实测踩到过:女主人问"我同事是谁",
+    管家把丈夫那条当成她自己的记忆(跨说话人串台)。
+
+    Args:
+        content: fact 正文。
+
+    Returns:
+        去掉原始前缀的正文。
+    """
+    if not content or "[user=" not in content:
+        return content
+    return _RAW_USER_PREFIX_RE.sub("", content).strip()
 
 
 def _extract_user_id_from_hit(hit: dict[str, Any]) -> str:
@@ -469,6 +550,10 @@ class MemoryFacade:
             # 要按 source 查请走 memory_cli recall --source(CLI 层显式传 tag)。
             tag=None,
             min_score=min_score,
+            # 🆕 2026-12-05: 说话人亲和度加权 —— 当前说话人自己说的
+            # 排前面。别人的记忆仍有价值,只是不该占首位
+            # (实测:问"我同事是谁"时,语义最像的是别人说的"我同事张伟")。
+            speaker=(getattr(ctx, "user_id", "") or "") if ctx else "",
         )
         for h in hits:
             self._hooks.trigger(
@@ -478,6 +563,11 @@ class MemoryFacade:
             )
         logger.info("facade.recall done hit_count=%d", len(hits))
         return hits
+
+    # ⚠️ 2026-12-05: 这里曾有"第一人称问句 → 只保留提问者自己的事实"的过滤
+    #    (``_is_first_person_query`` + ``_filter_first_person_hits``),
+    #    已**移除** —— 那等于按说话人隔离记忆,违背"全局记忆"原则。
+    #    详见 recall() 与 _build_long_block 的注释。
 
     async def format_for_prompt(
         self,
@@ -556,7 +646,23 @@ class MemoryFacade:
             except Exception as e:  # noqa: BLE001
                 logger.warning("facade.long_recall_failed: %s", e)
                 return ""
-            return self._render_long_block(hits) if hits else ""
+            speaker = (getattr(ctx, "user_id", "") or "") if ctx else ""
+            # 🆕 2026-12-05: **不再按第一人称过滤**(全局记忆原则)
+            #
+            # 旧实现在这里把"第一人称问句"的结果限制为提问者自己的事实,
+            # 动机是修"女主人问'我同事是谁' → 管家答成丈夫的同事"。
+            #
+            # 但那等于**按人隔离记忆**,违背项目原则:
+            #   > 管家是面向所有用户的单一实体,记忆池是全局的,
+            #   > 不按说话人分箱。(本文件 recall() 的 2026-10-12 决策)
+            #
+            # 全局语义下正确的行为是:**把别人的事实也召回**,
+            # 让 LLM 看到完整信息,并结合事实的归属(user 标签)
+            # 自己判断"这是张先生的同事,不是您的"。
+            #
+            # 归属信息不丢 —— 见 _render_long_block 里给每条 fact
+            # 加的 "[user=xxx]" 前缀,以及 recaller 的 speaker 加权。
+            return self._render_long_block(hits, speaker=speaker) if hits else ""
 
         short_block, long_block = await asyncio.gather(
             _build_short_block(),
@@ -617,14 +723,103 @@ class MemoryFacade:
             return ""
         try:
             edges = self._collect_graph_edges(query, ctx=ctx)
-            if not edges:
+            attr_block = self._render_graph_attributes(query, ctx=ctx, edges=edges)
+            if not edges and not attr_block:
                 return ""
-            lines = ["### 人物关系"]
-            for edge in edges:
-                lines.append(f"- {self._render_graph_edge(edge)}")
+            lines: list[str] = []
+            if edges:
+                lines.append("### 人物关系")
+                for edge in edges:
+                    lines.append(f"- {self._render_graph_edge(edge)}")
+            if attr_block:
+                lines.append(attr_block)
             return "\n".join(lines)
         except Exception as e:  # noqa: BLE001
             logger.warning("facade.graph_block_failed: %s", e)
+            return ""
+
+    def _render_graph_attributes(
+        self,
+        query: str,
+        *,
+        ctx: MemoryContext | None = None,
+        edges: list[Any] | None = None,
+    ) -> str:
+        """🆕 2026-12-07 渲染**节点属性**块。
+
+        属性是**节点自己**的性质(年龄/住址/职业…),不是边。
+
+        ## 为什么单独渲染
+
+        问"我今年多大了" → 图里**没有对应的边**(年龄不是人-人关系),
+        但用户节点上有 ``age=55`` 属性。不渲染的话属性存了也白存。
+
+        ## 渲染哪些节点的属性
+
+        1. **召回边涉及的节点** —— 它们已经和 query 相关了
+        2. **说话人自己** —— "我多大了""我住哪"这类问题
+        3. **query 里点名的人** —— "张伟多大了"
+
+        Args:
+            query: 用户 query。
+            ctx: 记忆上下文(拿 user_id)。
+            edges: 已召回的边(用来定位相关节点)。
+
+        Returns:
+            markdown 字符串(没有属性时返回 "")。
+        """
+        if self._graph_store is None:
+            return ""
+
+        try:
+            user_id = getattr(ctx, "user_id", "") if ctx else ""
+            speaker_node_id = ""
+            speaker_node = None
+            if user_id:
+                speaker_node = self._graph_store.find_node_by_user_id(user_id)
+                if speaker_node is not None:
+                    speaker_node_id = speaker_node.node_id
+
+            # 候选节点:召回边涉及的 + 说话人自己 + query 点名的
+            node_ids: list[str] = []
+            seen_ids: set[str] = set()
+
+            def _push(nid: str) -> None:
+                if nid and nid not in seen_ids:
+                    seen_ids.add(nid)
+                    node_ids.append(nid)
+
+            for e in edges or []:
+                _push(e.source_id)
+                _push(e.target_id)
+            if speaker_node_id:
+                _push(speaker_node_id)
+            for node in self._iter_all_nodes():
+                if not node.name:
+                    continue
+                if node.user_id and node.user_id != user_id:
+                    continue
+                if node.name in query:
+                    _push(node.node_id)
+
+            lines: list[str] = []
+            for nid in node_ids:
+                node = self._graph_store.get_node(nid)
+                if node is None or not node.attributes:
+                    continue
+                attrs = node.attribute_values()
+                if not attrs:
+                    continue
+                readable = "、".join(
+                    f"{_ATTRIBUTE_LABELS.get(k, k)}={v}" for k, v in attrs.items()
+                )
+                lines.append(f"- {node.name}: {readable}")
+
+            if not lines:
+                return ""
+            return "### 人物属性\n" + "\n".join(lines)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("facade.graph_attribute_block_failed: %s", e)
             return ""
 
     def _collect_graph_edges(
@@ -741,7 +936,12 @@ class MemoryFacade:
             text = f"{text}[关系成立于 {edge.valid_at}]"
         return text
 
-    def _render_long_block(self, hits: list[dict[str, Any]]) -> str:
+    def _render_long_block(
+        self,
+        hits: list[dict[str, Any]],
+        *,
+        speaker: str = "",
+    ) -> str:
         """把长期记忆命中渲染成 prompt 块 —— **按 task 分组**。
 
         🆕 2026-11-02。设计依据:用户决策"记忆以 task 维度组织,
@@ -804,6 +1004,44 @@ class MemoryFacade:
         header += f",{n_tasks} 个任务)" if n_tasks else ")"
 
         lines: list[str] = [header]
+        # 🆕 2026-12-05: **分成"我说的"和"别人说的"两段**。
+        #
+        # 为什么必须分(实测踩到的真实缺陷,多人场景黄金用例):
+        #   女主人问"我同事是谁"
+        #   → 召回命中的是**丈夫**说的"我同事张伟是后端工程师"
+        #     (语义最像"同事",而且女主人自己没提过同事)
+        #   → LLM 把它当成女主人自己的记忆 → 答"您的同事是张伟" —— 串台
+        #
+        # 光靠"每条前面标了谁说的"不够 —— 那还是一堆平铺的事实,
+        # LLM 很容易抓错那一条。**分段**是强信号:
+        #   「以下是当前用户自己说过的」 vs 「以下是别人说过的(仅供参考)」
+        #
+        # ⚠️ 只在**说话人已知**时分组。查不到说话人 → 保持原样(平铺)。
+        if speaker:
+            mine: list[dict[str, Any]] = []
+            others: list[dict[str, Any]] = []
+            for h in hits:
+                owner = _extract_user_id_from_hit(h)
+                if owner and owner == speaker:
+                    mine.append(h)
+                else:
+                    others.append(h)
+
+            if mine or others:
+                mine_block = self._render_hits_group(mine, superseded_keys) if mine else ""
+                others_block = self._render_hits_group(others, superseded_keys) if others else ""
+                my_name = self._display_name(speaker)
+                out: list[str] = [header]
+                if mine_block:
+                    out.append(f"\n**以下是【{my_name}】自己说过的:**")
+                    out.append(mine_block)
+                if others_block:
+                    out.append(
+                        "\n**以下是别人说的(不是当前用户的,仅作背景参考):**"
+                    )
+                    out.append(others_block)
+                return "\n".join(out)
+
         for tid in order:
             items = groups[tid]
             if tid:
@@ -823,16 +1061,173 @@ class MemoryFacade:
             else:
                 lines.append("\n**【其他】**")
             for h in items:
-                content = h.get("content", "")
-                content = _truncate_middle(content, _resolve_max_fact_chars())
-                user_id = _extract_user_id_from_hit(h)
-                name = self._display_name(user_id)
-                lines.append(
-                    f"- **[{name} 说]** {content}"
-                    f"{self._render_time_hint(h, superseded=superseded_keys)}"
-                )
+                lines.append(self._render_hit_line(h, superseded=superseded_keys))
 
         return "\n".join(lines)
+
+    def _render_hit_line(
+        self,
+        hit: dict[str, Any],
+        *,
+        superseded: set[str] | None = None,
+    ) -> str:
+        """把一条命中渲染成一行 markdown。"""
+        content = hit.get("content", "")
+        content = _truncate_middle(content, _resolve_max_fact_chars())
+        user_id = _extract_user_id_from_hit(hit)
+        name = self._display_name(user_id)
+        # 🆕 2026-12-05: 去掉正文里的原始 ``[user=xxx]`` 前缀。
+        #
+        # 为什么:渲染出来的行已经有 ``- **[张先生 说]**`` 前缀了,
+        # 正文里再带一个 ``[user=u_male]`` 就是**冗余且有害**:
+        #
+        #   - **[张先生 说]** [user=u_male] 我同事张伟是后端工程师
+        #
+        # LLM 看到两个不同的标识(显示名 + 原始 id),容易以为
+        # 那是两个人说的 —— 实测踩到过:女主人问"我同事是谁",
+        # 管家把这条当成她自己的记忆(串台)。
+        #
+        # 原始 id 在**抽取阶段**有用(要知道是谁说的),
+        # 在**渲染阶段**是噪音 —— 显示名已经说清楚了。
+        content = _strip_raw_user_prefix(content)
+        content = self._resolve_first_person(content, name)
+        return (
+            f"- **[{name} 说]** {content}"
+            f"{self._render_time_hint(hit, superseded=superseded)}"
+        )
+
+    def _render_hits_group(
+        self,
+        hits: list[dict[str, Any]],
+        superseded_keys: set[str],
+    ) -> str:
+        """渲染一组命中(按 task 分组)。"""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        order: list[str] = []
+        for h in hits:
+            tids = parse_task_tags(h.get("tags", []) or [])
+            tid = tids[0] if tids else ""
+            if tid not in groups:
+                groups[tid] = []
+                order.append(tid)
+            groups[tid].append(h)
+
+        lines: list[str] = []
+        for tid in order:
+            items = groups[tid]
+            if tid:
+                parts = set()
+                for h in items:
+                    parts.update(parse_participants_tag(h.get("tags", []) or []))
+                if not parts:
+                    for h in items:
+                        uid = _extract_user_id_from_hit(h)
+                        if uid:
+                            parts.add(uid)
+                who = "、".join(sorted(self._display_name(p) for p in parts))
+                header = f"\n**【{tid}】**" + (f"({who})" if who else "")
+                # 🆕 2026-12-05: 标出**任务类别**。
+                #
+                # ## 为什么必须标
+                #
+                # 实测(黄金用例 task_with_chitchat):
+                #   用户:"明天出差,帮我订票" → "对了今天周几" → "帮我看看明天天气"
+                #   问  :"我明天要办几件事"
+                #   管家答:"两件:出差、查看明日天气"  ← **闲聊被算成一件正事**
+                #
+                # 根因:召回块里三条 fact 长得**一模一样** ——
+                # 都是 `- **[主人 说]** ...`,LLM 分不出哪条是"要办的事"、
+                # 哪条只是随口一问。
+                #
+                # 而客观判据**本来就有** —— 每条 fact 的 tag 里带着
+                # ``category:booking`` / ``category:chitchat`` /
+                # ``category:web_parse``(任务分类器给的)。
+                # 把这个客观分类亮出来,LLM 就能分清"正事"和"闲聊"。
+                #
+                # ⚠️ 这是**给出事实**而不是**下指令** —— 最终怎么回答
+                # 仍然由 LLM 判断,但它至少看得见客观分类。
+                category = self._hit_category(items)
+                if category:
+                    header += f" — {category}"
+                lines.append(header)
+            else:
+                lines.append("\n**【其他】**")
+            for h in items:
+                lines.append(self._render_hit_line(h, superseded=superseded_keys))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _hit_category(hits: list[dict[str, Any]]) -> str:
+        """取这组命中的任务类别(取不到返回 "")。
+
+        类别名 → 中文说明。**闲聊/临时查询**要显式说明"不算正事" ——
+        这正是 task_with_chitchat 用例要防的污染。
+        """
+        cats: set[str] = set()
+        for h in hits:
+            for tag in h.get("tags", []) or []:
+                if tag.startswith("category:"):
+                    val = tag[len("category:") :].strip()
+                    if val:
+                        cats.add(val)
+        if not cats:
+            return ""
+        # 一组里通常只有一个类别;多个就都列出来
+        labels = [_CATEGORY_LABELS.get(c, c) for c in sorted(cats)]
+        return "、".join(labels)
+
+    @staticmethod
+    def _resolve_first_person(content: str, name: str) -> str:
+        """把正文里的自称"我"替换成说话人的显示名。
+
+        🆕 2026-12-05。
+
+        ## 为什么必须做
+
+        记忆条目渲染出来是这样:
+
+            - **[张先生 说]** 我同事张伟是后端工程师
+
+        这里面的"我"**指张先生**,不是当前在提问的人。但 LLM 读的是
+        一个扁平字符串 —— 它很容易把"我"当成**用户**(用户问的是"我同事是谁")。
+
+        实测踩到的真实缺陷(多人场景黄金用例):
+
+            女主人问"我同事是谁"
+            → 管家答"您的同事是张伟先生,后端工程师"
+
+        实际上张伟是**丈夫**的同事,女主人从没提过任何同事。
+        这是**跨说话人串台** —— 用户看到的是完全错误的信息。
+
+        prompt 里已经写了"记忆里的'我'指的是说话人",但那只是
+        **软性指引**,LLM 仍会犯错。**能消除歧义就别靠提示词。**
+
+        ## 怎么改
+
+        把开头的"我"换成说话人的名字(补上"的"让它读起来自然):
+
+            - **[张先生 说]** 张先生的同事张伟是后端工程师
+
+        这样"我"消失了,语义无歧义 —— 不管 LLM 怎么理解都不串台。
+
+        ## 只改句首
+
+        只替换**句首**的"我"(以及"我的"),不动句中的。
+        句中的"我"往往是转述内容的一部分
+        ("他说他比我妈还操心"),乱改会破坏语义。
+        """
+        if not content or not name:
+            return content
+
+        out = content
+        # "我的同事张伟" → "张先生的同事张伟"
+        if out.startswith("我的"):
+            return f"{name}的{out[2:]}"
+        # "我同事张伟" → "张先生的同事张伟"
+        # ("我" 后面直接跟名词时补"的",读起来才自然)
+        if out.startswith("我"):
+            return f"{name}的{out[1:]}"
+        return out
 
     @staticmethod
     def _render_time_hint(

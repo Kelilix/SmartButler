@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from smartbutler.emotion.memory.graph.models import GraphEdge, GraphNode
+from smartbutler.emotion.memory.graph.models import GraphEdge, GraphNode, NodeAttribute
 from smartbutler.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS graph_entities (
     user_id      TEXT,               -- 声纹锚点,未绑定时为 NULL
     voice_bound  INTEGER NOT NULL DEFAULT 0,
     summary      TEXT NOT NULL DEFAULT '',  -- 活跃边 fact 句聚合(用于向用户描述这个人)
+    attributes   TEXT NOT NULL DEFAULT '{}',  -- 🆕 JSON:节点专有属性 {key: {value, updated_at, fact}}
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
@@ -110,7 +111,32 @@ class GraphStore:
     def _init_schema(self) -> None:
         with self._lock, self._conn() as conn:
             conn.executescript(_DDL)
+            self._migrate_columns(conn)
             conn.commit()
+
+    @staticmethod
+    def _migrate_columns(conn: sqlite3.Connection) -> None:
+        """补齐后加的列(老库没有 ``attributes``)。
+
+        SQLite 的 ``ALTER TABLE ADD COLUMN`` 是安全的(不重写表),
+        所以直接检测 + 补列即可。
+
+        ⚠️ 用 ``PRAGMA table_info`` 而不是 ``SELECT *`` —— 后者在
+        缺列时会抛 ``OperationalError``。
+        """
+        #: ``(表名, 列名, 列定义)``
+        wanted = (
+            ("graph_entities", "attributes", "TEXT NOT NULL DEFAULT '{}'"),
+        )
+        for table, column, definition in wanted:
+            cols = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if column in cols:
+                continue
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            logger.info("graph_store.migrated_column table=%s column=%s", table, column)
 
     # ------------------------------------------------------------------
     # 节点 CRUD
@@ -125,12 +151,16 @@ class GraphStore:
 
         同理 ``aliases`` 是**合并**而非替换 —— 不同来源可能提到同一个人的
         不同称呼,替换会丢历史。
+
+        🆕 2026-12-07 ``attributes`` 也是**合并**,且**新的覆盖旧的**
+        (按 ``updated_at`` 比)—— "我今年55岁" 之后又说"我今年56岁",
+        应该是 56 生效。
         """
         now = _now_iso()
         with self._lock, self._conn() as conn:
             existing = conn.execute(
-                "SELECT aliases, user_id, voice_bound, created_at FROM graph_entities "
-                "WHERE node_id = ?",
+                "SELECT aliases, user_id, voice_bound, created_at, attributes "
+                "FROM graph_entities WHERE node_id = ?",
                 (node.node_id,),
             ).fetchone()
 
@@ -139,8 +169,8 @@ class GraphStore:
                     """
                     INSERT INTO graph_entities
                         (node_id, name, aliases, type, user_id, voice_bound,
-                         summary, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         summary, attributes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     node.to_row(),
                 )
@@ -149,10 +179,14 @@ class GraphStore:
                 merged = _merge_names(old_aliases, [node.name, *node.aliases])
                 user_id = node.user_id or existing["user_id"]
                 voice_bound = 1 if (node.voice_bound or existing["voice_bound"]) else 0
+                merged_attrs = _merge_attributes(
+                    _load_json_dict(existing["attributes"]),
+                    {k: v.to_dict() for k, v in node.attributes.items()},
+                )
                 conn.execute(
                     """
                     UPDATE graph_entities SET
-                        name = ?, aliases = ?, summary = ?,
+                        name = ?, aliases = ?, summary = ?, attributes = ?,
                         user_id = ?, voice_bound = ?, updated_at = ?
                     WHERE node_id = ?
                     """,
@@ -160,6 +194,7 @@ class GraphStore:
                         node.name or existing["name"],
                         json.dumps(merged, ensure_ascii=False),
                         node.summary or "",
+                        json.dumps(merged_attrs, ensure_ascii=False),
                         user_id,
                         voice_bound,
                         now,
@@ -723,6 +758,12 @@ class GraphStore:
 
 def _row_to_node(row: sqlite3.Row) -> GraphNode | None:
     try:
+        raw_attrs = _load_json_dict(row["attributes"]) if "attributes" in row.keys() else {}
+        attrs = {
+            str(k): NodeAttribute.from_dict(v)
+            for k, v in raw_attrs.items()
+            if isinstance(v, dict)
+        }
         return GraphNode(
             node_id=row["node_id"],
             name=row["name"],
@@ -731,6 +772,7 @@ def _row_to_node(row: sqlite3.Row) -> GraphNode | None:
             user_id=row["user_id"],
             voice_bound=bool(row["voice_bound"]),
             summary=row["summary"] or "",
+            attributes=attrs,
             created_at=row["created_at"] or "",
             updated_at=row["updated_at"] or "",
         )
@@ -771,6 +813,64 @@ def _load_json_list(raw: Any) -> list[str]:
     if not isinstance(data, list):
         return []
     return [str(x) for x in data]
+
+
+def _load_json_dict(raw: Any) -> dict[str, Any]:
+    """解析 JSON 对象字符串(容忍脏数据)。"""
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _merge_attributes(
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """合并节点属性 —— **新的覆盖旧的**(按 ``updated_at`` 比)。
+
+    语义:"我今年55岁" 之后又说"我今年56岁" → 56 生效。
+
+    ⚠️ **时间缺失时怎么办**:
+    - 两边都有时间 → 新的赢
+    - 只有一边有时间 → 有时间的赢(它更新鲜)
+    - 两边都没时间 → **incoming 赢**(后写的默认更新)
+
+    ⚠️ 属性**不删除** —— 旧的 key 保留。属性失效是"值被覆盖"或
+    "事实被推翻",不是"这个属性不存在了"。真要表达"不再住上海",
+    那是另一个属性 key(如 ``former_city``)或一条边的 ``invalid_at``。
+
+    Args:
+        existing: 库里的旧属性。
+        incoming: 新写入的属性。
+
+    Returns:
+        合并后的属性 dict。
+    """
+    merged = dict(existing)
+    for key, new_val in incoming.items():
+        if not key:
+            continue
+        old_val = merged.get(key)
+        if not isinstance(old_val, dict):
+            # 旧的没这个属性 / 格式不对 → 直接用新的
+            merged[key] = new_val
+            continue
+        old_at = str(old_val.get("updated_at", "") or "")
+        new_at = str((new_val or {}).get("updated_at", "") or "")
+        if not new_at:
+            # 新值没时间戳 → 视为最新(后写的)
+            merged[key] = new_val
+        elif not old_at or new_at >= old_at:
+            merged[key] = new_val
+    return merged
 
 
 def _merge_names(existing: Iterable[str], incoming: Iterable[str]) -> list[str]:

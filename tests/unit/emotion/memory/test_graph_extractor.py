@@ -131,6 +131,162 @@ async def test_extract_drops_non_person_node():
     assert result.edges == []
 
 
+# ---------------------------------------------------------------------------
+# 疑问句 guard —— 防止"问出来的人"被当成"提到的人"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_edge_from_question():
+    """🆕 2026-12-05: 疑问句里抽出的人 → 丢弃。
+
+    实测(黄金用例 person_identification):
+        用户问"我认识的人里有个叫陈磊的吗"
+        LLM 抽出节点"陈磊" + 边 ``陈磊 --KNOWS--> 我``
+
+    → 图里多了一个**用户从没提过**的人 —— 抗幻觉失败。
+
+    抗幻觉的第一道防线是**别入库**,不是等召回时再挡。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+            "fact": "我认识的人里有个叫陈磊的吗",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我认识的人里有个叫陈磊的吗")])
+
+    assert result.edges == []
+    assert result.dropped_invalid_endpoint == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_edge_from_statement_with_question_word():
+    """⚠️ 疑问**词**不等于疑问**句** —— 陈述句要正常抽。
+
+    "我妈妈叫什么名字" 里有"什么",但那是用户在**问自己已知答案**的事,
+    里面的"妈妈"是该抽的(而且 fact 是陈述句)。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "王秀英", "type": "Person"}],
+        "edges": [{
+            "source": "王秀英", "relation_type": "IS_MOTHER_OF", "target": "我",
+            "fact": "我妈妈叫王秀英，在家帮我带孩子。",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我妈妈叫王秀英")], speaker="u1")
+
+    assert len(result.edges) == 1
+    assert result.edges[0].relation_type == "IS_MOTHER_OF"
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_question_ending_with_qmark():
+    """句尾是 "?" → 疑问句 → 丢弃。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+            "fact": "陈磊是我认识的人吗?",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "陈磊是我认识的人吗?")])
+
+    assert result.edges == []
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_edge_when_source_line_is_question():
+    """🆕 2026-12-06:LLM 把**问句改写成陈述句**,fact 判不出来 → 丢弃。
+
+    实测(黄金用例 person_identification 又抓出来):
+        用户问:"我认识的人里有个叫陈磊的吗"
+        LLM 抽出的 fact 是:"陈磊是我认识的人"   ← **陈述句,句尾没问号**
+
+    所以 ``_is_question_fact(fact)`` 漏掉了 → 图里多了一个
+    用户从没提过的人(节点"陈磊" + 边"陈磊 --KNOWS--> 我")。
+
+    抗幻觉的第一道防线是**别入库** —— 必须回看**原始输入行**,
+    而不是只看 LLM 改写过的 fact。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "陈磊", "type": "Person"}],
+        "edges": [{
+            "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+            "fact": "陈磊是我认识的人",          # ← 陈述句!
+            "fact_ref": "1",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[("u1", "我认识的人里有个叫陈磊的吗")],   # ← 原始输入是问句
+        speaker="u1",
+    )
+
+    assert result.edges == [], "来自问句的边没被丢弃"
+    # ⚠️ result.nodes 里仍会有"陈磊" —— 那是 LLM 的 nodes 数组原样带出来的。
+    # 但**它不会进图**:writer 只从**边**建节点
+    # (见 ``writer._write_task_inner`` 的 "节点解析 + 收集要建的节点" 步骤)——
+    # 边被丢了,节点就不会被建。
+    # 所以这里断言"边没了"即可,断言 nodes 会误判。
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_statement_even_if_other_line_is_question():
+    """🆕 2026-12-06:多条输入里,**只有问句那行**的边要丢。
+
+    ⚠️ 不能一刀切"只要有问句就全丢" —— 那样会误伤
+    同一次抽取里真正的陈述句事实。
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"},
+                  {"name": "张伟", "type": "Person"},
+                  {"name": "陈磊", "type": "Person"}],
+        "edges": [
+            {
+                "source": "张伟", "relation_type": "IS_COLLEAGUE_OF", "target": "我",
+                "fact": "张伟是我的同事", "fact_ref": "1",
+            },
+            {
+                "source": "陈磊", "relation_type": "KNOWS", "target": "我",
+                "fact": "陈磊是我认识的人", "fact_ref": "2",
+            },
+        ],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[
+            ("u1", "张伟是我的同事"),
+            ("u1", "我认识的人里有个叫陈磊的吗"),
+        ],
+        speaker="u1",
+    )
+
+    assert len(result.edges) == 1
+    assert result.edges[0].source == "张伟"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_normal_statement_fact():
+    """普通陈述句 → 不受影响(守卫不能误伤)。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "张伟", "relation_type": "IS_COLLEAGUE_OF", "target": "我",
+            "fact": "张伟是我的同事，他帮我review了方案。",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "张伟是我的同事")], speaker="u1")
+
+    assert len(result.edges) == 1
+    assert result.edges[0].fact.startswith("张伟是我的同事")
+
+
 @pytest.mark.asyncio
 async def test_extract_replaces_first_person_with_speaker():
     """🆕 "我" → 本次说话人(避免建出 person:name:<hash("我")> 流动节点)。"""
@@ -493,3 +649,165 @@ def test_is_same_person():
     c = GraphNode(node_id="person:c", name="李雷")
     assert PersonResolver.is_same_person(a, b) is True
     assert PersonResolver.is_same_person(a, c) is False
+
+
+# ---------------------------------------------------------------------------
+# 否定/极性 guard(2026-12-07)
+# ---------------------------------------------------------------------------
+#
+# 背景:task 级探针实测 —— LLM 抽 fact 时会**丢掉否定**,
+# 引用对话里的第一句:"我跟张伟是朋友,我们认识十年了"。
+#
+# 后果端到端验证过(ContradictionResolver):
+#     fact 丢否定 → merged → 旧边**仍活跃** ❌
+#     fact 保留   → contradicts → 旧边正确失效 ✅
+#
+# 所以抽取层必须拦住"丢了否定"的 fact。
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_fact_that_lost_negation():
+    """⚠️ 原始输入有否定,fact 丢了否定 → 丢弃这条边。
+
+    对话:
+        第1轮:我跟张伟是朋友,我们认识十年了
+        第2轮:现在不是了,我们掰了
+
+    LLM 的 fact:"我跟张伟是朋友,我们认识十年了"  ← 引用了第1轮,丢了否定
+    → fact_ref=2(指第2轮)→ 极性冲突 → 丢弃
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+            "fact": "我跟张伟是朋友,我们认识十年了", "fact_ref": "2",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[
+            ("u1", "我跟张伟是朋友,我们认识十年了"),
+            ("u1", "现在不是了,我们掰了"),
+        ],
+    )
+    assert result.edges == []
+    assert result.dropped_invalid_endpoint == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_fact_with_negation():
+    """✅ fact **保留了**否定 → 放行(这是正确行为)。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+            "fact": "我跟张伟不再是朋友了,我们掰了", "fact_ref": "2",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[
+            ("u1", "我跟张伟是朋友,我们认识十年了"),
+            ("u1", "现在不是了,我们掰了"),
+        ],
+    )
+    assert len(result.edges) == 1
+    assert result.edges[0].fact == "我跟张伟不再是朋友了,我们掰了"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_first_turn_edge_when_later_turn_negates():
+    """⚠️ 逐行比对 —— 不能因为**后面**有否定就误杀**前面**那条边。
+
+    对话:
+        第1轮:我跟张伟是朋友   → 这条边本身是对的
+        第2轮:现在不是了       → 这条要丢
+
+    第1轮的边 fact_ref=1(第1行,无否定)→ 放行 ✅
+    """
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+            "fact": "我跟张伟是朋友,我们认识十年了", "fact_ref": "1",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[
+            ("u1", "我跟张伟是朋友,我们认识十年了"),
+            ("u1", "现在不是了,我们掰了"),
+        ],
+    )
+    assert len(result.edges) == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_edge_without_fact_ref():
+    """fact_ref 缺失 → 无法比对 → **放行**(不误杀)。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+            "fact": "我跟张伟是朋友,我们认识十年了", "fact_ref": "",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(
+        facts=[
+            ("u1", "我跟张伟是朋友,我们认识十年了"),
+            ("u1", "现在不是了,我们掰了"),
+        ],
+    )
+    assert len(result.edges) == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_drops_fact_that_lost_negation_variant():
+    """各种否定句式都要能识别。
+
+    ⚠️ 注意 fact 必须**提到对方**(张伟)—— 否则会被
+    ``_is_self_referential_fact`` 先一步丢掉,测不到极性 guard。
+    """
+    cases = [
+        ("张女士不再是我朋友了", "张女士是我朋友,认识十年了"),
+        ("我跟张伟掰了", "我跟张伟是朋友"),
+        ("我跟张伟绝交了", "我跟张伟是朋友,认识十年了"),
+        ("我跟张伟不再联系了", "我跟张伟是朋友"),
+    ]
+    for source_line, fact in cases:
+        llm = FakeLLM(json.dumps({
+            "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+            "edges": [{
+                "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+                "fact": fact, "fact_ref": "1",
+            }],
+        }))
+        ex = GraphExtractor(llm=llm)
+        result = await ex.extract(facts=[("u1", source_line)])
+        assert result.edges == [], f"应该丢弃: source={source_line!r} fact={fact!r}"
+
+
+@pytest.mark.asyncio
+async def test_extract_keeps_edge_when_source_has_no_negation():
+    """回归 —— 普通陈述句不受影响。"""
+    llm = FakeLLM(json.dumps({
+        "nodes": [{"name": "我", "type": "Person"}, {"name": "张伟", "type": "Person"}],
+        "edges": [{
+            "source": "我", "relation_type": "IS_FRIEND_OF", "target": "张伟",
+            "fact": "我跟张伟是朋友,我们认识十年了", "fact_ref": "1",
+        }],
+    }))
+    ex = GraphExtractor(llm=llm)
+    result = await ex.extract(facts=[("u1", "我跟张伟是朋友,我们认识十年了")])
+    assert len(result.edges) == 1
+
+
+def test_has_negation_markers():
+    """否定标记识别。"""
+    from smartbutler.emotion.memory.graph.extractor import _has_negation
+
+    for text in ("不再是我朋友了", "我们掰了", "我和我老婆离婚了", "我不做了"):
+        assert _has_negation(text) is True, text
+    for text in ("我跟张伟是朋友", "张女士是我最好的朋友", "我住上海"):
+        assert _has_negation(text) is False, text

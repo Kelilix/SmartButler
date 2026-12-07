@@ -28,6 +28,7 @@ from smartbutler.emotion.memory.graph.models import (
     GraphEdge,
     GraphEdgeCandidate,
     GraphNode,
+    NodeAttribute,
     make_edge_id,
 )
 from smartbutler.emotion.memory.graph.resolver import PersonResolver
@@ -332,6 +333,30 @@ class GraphWriter:
         for node in node_map.values():
             self._store.upsert_node(node)
 
+        # 3.5) 🆕 2026-12-07 落属性
+        #
+        # 属性是**节点自己**的性质,不走边 —— 所以独立于边的流程,
+        # 也不参与矛盾消解(属性没有"矛盾"概念,只有"值被覆盖")。
+        #
+        # 归属:属性 owner 是**人名**,要用和边端点**同一套解析**
+        # (否则会建出分身节点)。
+        n_attr = 0
+        for owner_name, attrs in result.attributes.items():
+            owner_node = await self._resolve_or_create(owner_name, node_map)
+            if owner_node is None:
+                continue
+            for key, cand in attrs.items():
+                owner_node.attributes[key] = NodeAttribute(
+                    value=cand.value,
+                    updated_at=valid_at or _now_iso(),
+                    fact=cand.fact,
+                    source=task_id,
+                )
+                n_attr += 1
+            # ⚠️ upsert_node 是**合并**语义(新的覆盖旧的),
+            # 所以要在设置完属性**之后**再落库。
+            self._store.upsert_node(owner_node)
+
         # 4) 落边(先过矛盾消解)
         new_edges = 0
         for cand, src_id, tgt_id in resolved_edges:
@@ -405,9 +430,9 @@ class GraphWriter:
         )
 
         logger.info(
-            "graph_writer.written task_id=%s nodes=%s edges=%s dropped_endpoint=%s "
-            "dropped_predicate=%s",
-            task_id, len(node_map), new_edges,
+            "graph_writer.written task_id=%s nodes=%s edges=%s attrs=%s "
+            "dropped_endpoint=%s dropped_predicate=%s",
+            task_id, len(node_map), new_edges, n_attr,
             result.dropped_invalid_endpoint, result.dropped_unknown_predicate,
         )
         return (len(node_map), new_edges)

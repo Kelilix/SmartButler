@@ -178,11 +178,73 @@ def make_edge_id(
 
 
 @dataclass
+class NodeAttribute:
+    """一个节点属性(key-value + 时间戳)。
+
+    Attributes:
+        value: 属性值(字符串)。
+        updated_at: 属性**最后一次被确认**的时间(ISO 8601)。
+            用于"新的覆盖旧的" —— "55岁" → "56岁"。
+        fact: 依据的原始语句(供召回时给 LLM 看)。
+        source: 属性来源的 task_id(溯源)。
+    """
+
+    value: str
+    updated_at: str = ""
+    fact: str = ""
+    source: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        """转成可 JSON 序列化的 dict。"""
+        out = {"value": self.value}
+        if self.updated_at:
+            out["updated_at"] = self.updated_at
+        if self.fact:
+            out["fact"] = self.fact
+        if self.source:
+            out["source"] = self.source
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "NodeAttribute":
+        """从 dict 还原(容错:缺字段不炸)。"""
+        if not isinstance(data, dict):
+            return cls(value=str(data))
+        return cls(
+            value=str(data.get("value", "")),
+            updated_at=str(data.get("updated_at", "")),
+            fact=str(data.get("fact", "")),
+            source=str(data.get("source", "")),
+        )
+
+
+@dataclass
 class GraphNode:
     """人物节点。
 
     ``node_id`` 一旦创建**永不改变** —— 绑定声纹只补 ``user_id`` /
     ``voice_bound`` / ``aliases``。
+
+    🆕 2026-12-07 ``attributes`` —— **节点专有属性**。
+
+    为什么属性在节点上而不是边上:
+    - 边是**两个节点的关联关系**("张伟是我的同事")
+    - 属性是**节点自己**的性质("张伟 55 岁"/"张伟住在上海")
+
+    把属性做成边会立刻坏掉:
+    - "张伟 55 岁" 变成 ``张伟 --HAS_AGE--> 55`` —— 55 是个**数字**,
+      不是 Person,而端点校验要求两端都是 Person → 整条边被丢弃
+    - 属性会随时间变化("55 岁" → "56 岁"),边没有"这个值过期了"的语义
+
+    属性结构::
+
+        {
+          "age": {"value": "55", "updated_at": "2026-12-07T...", "fact": "我今年55岁"},
+          "city": {"value": "上海", "updated_at": "..."},
+        }
+
+    ``value`` 永远是**字符串**(不强制类型化 —— "55" 和 "五十五" 都是合法的年龄表达)。
+    同 key 重复出现时,**时间新的覆盖旧的**(见 ``store.upsert_node``)。
     """
 
     node_id: str
@@ -192,6 +254,7 @@ class GraphNode:
     user_id: str | None = None
     voice_bound: bool = False
     summary: str = ""
+    attributes: dict[str, "NodeAttribute"] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
 
@@ -203,6 +266,10 @@ class GraphNode:
                 out.append(n)
         return out
 
+    def attribute_values(self) -> dict[str, str]:
+        """属性的扁平视图(``{key: value}``)—— 召回/摘要用。"""
+        return {k: v.value for k, v in self.attributes.items() if v.value}
+
     def to_row(self) -> tuple:
         return (
             self.node_id,
@@ -212,6 +279,10 @@ class GraphNode:
             self.user_id,
             1 if self.voice_bound else 0,
             self.summary,
+            json.dumps(
+                {k: v.to_dict() for k, v in self.attributes.items()},
+                ensure_ascii=False,
+            ),
             self.created_at,
             self.updated_at,
         )
@@ -289,6 +360,7 @@ __all__ = [
     "GraphEdge",
     "GraphEdgeCandidate",
     "GraphNode",
+    "NodeAttribute",
     "all_edge_types",
     "is_symmetric",
     "make_edge_id",
