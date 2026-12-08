@@ -24,7 +24,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-
 # ---------------------------------------------------------------------------
 # 数据类
 # ---------------------------------------------------------------------------
@@ -44,6 +43,16 @@ class ReactiveSubmission:
 
     Phase 7.5+ 可在此基础上加 ``content_blocks: list[ContentBlock]`` 支持
     多模态(图片 / 音频),本阶段只走文本。
+
+    🆕 7.4 metadata 协议注释(钩子 5):
+        约定键(可加新键,但**不动 dataclass 字段**——沿用不变量 #8 协议稳定):
+        - ``modality_tags: list[str]``
+            - 文本交互 → ``["text"]``
+            - VoiceAdapter(7.6) → ``["text", "audio"]``
+            - CameraAdapter(7.8) → ``["text", "image", "video"]``
+        - ``image_ref: str``  —— 7.8 写入原始图片路径
+        - ``audio_ref: str``  —— 7.6 写入原始音频路径
+        7.9 多模态召回时按 modality_tags 过滤;7.4-7.8 业务层不读这些键。
     """
 
     user_input: str
@@ -88,6 +97,17 @@ class ButlerReply:
     - ``source``: 哪条入口产生 — ``"reactive"`` / ``"proactive"``
     - ``related_event_id``: Proactive 时挂的关联事件 ID
     - ``metadata``: 自由扩展(后续可塞 tool_call 统计 / latency 等)
+
+    🆕 7.4 metadata 协议注释(钩子 5):
+        约定键(可加新键,**不动 dataclass 字段**——沿用不变量 #8 协议稳定):
+        - ``modality_tags: list[str]``
+            - 纯文本答复 → ``["text"]``
+            - 含 TTS(7.7) → ``["text", "audio"]``
+        - ``latency_ms: float``  —— 后续 7.5 性能监控
+        - ``tool_call_count: int`` —— 后续 7.5 工具调用统计
+        - 🆕 2026-11-10 ``generation: int`` —— 用户输入代次号(L2 打断用)。
+            播放前用它判断"这条回复是否已过时"。
+            见 :class:`smartbutler.voice.generation.GenerationTracker`。
     """
 
     content: str
@@ -96,6 +116,26 @@ class ButlerReply:
     source: str = "reactive"
     related_event_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    # -------------------------------------------------------------------------
+    # 🆕 2026-11-10:输入代次(L2 打断)
+    # -------------------------------------------------------------------------
+
+    @property
+    def generation(self) -> int:
+        """用户输入代次号(0 = 未知)。
+
+        从 ``metadata["generation"]`` 取 —— 沿用「不动 dataclass 字段」的
+        协议稳定不变量(见类 docstring)。
+
+        播放端(TTSOutputAdapter)用它判断:LLM 算完这段时间里,
+        用户是不是又说了新话?是的话这条回复就过时了,不该播。
+        """
+        value = self.metadata.get("generation", 0)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
 
 
 # ---------------------------------------------------------------------------
