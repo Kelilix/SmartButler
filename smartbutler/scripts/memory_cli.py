@@ -41,13 +41,10 @@ from smartbutler.emotion.memory.consolidation import Consolidator
 from smartbutler.emotion.memory.hooks import MemoryHooks
 from smartbutler.emotion.memory.long_term import LongTermStore
 from smartbutler.emotion.memory.summarizer import (
-    FiveW1HExtractor,
-    HeuristicSummarizer,
     LLMScorer,
     LLMSummarizer,
 )
 from smartbutler.emotion.memory.vacuum import VacuumService
-from smartbutler.storage.qdrant import QdrantStorage
 
 
 def _build_store(args: argparse.Namespace) -> LongTermStore:
@@ -63,6 +60,37 @@ def _build_store(args: argparse.Namespace) -> LongTermStore:
     )
 
 
+# ---------------------------------------------------------------------------
+# 路径解析(与运行时共用 smartbutler.emotion.memory.paths)
+#
+# ⚠️ 2026-11-09 事故:CLI 默认用 ``data/short_term.db``,
+#    运行时用 ``data/memory/short_term.db`` —— 差一层目录,
+#    导致"全清理"清的是空壳库,真实数据纹丝不动。
+#    现在两者都走 ``paths.resolve_*``,不会再分叉。
+# ---------------------------------------------------------------------------
+
+
+def _archive_path(args: argparse.Namespace) -> Path:
+    """archived 备份库路径(默认 ``data/memory/deleted_archive.db``)。"""
+    from smartbutler.emotion.memory.paths import resolve_archive_db_path
+
+    return resolve_archive_db_path(getattr(args, "archive_path", None))
+
+
+def _stm_path(args: argparse.Namespace) -> Path:
+    """短期记忆库路径(默认 ``data/memory/short_term.db``)。"""
+    from smartbutler.emotion.memory.paths import resolve_short_term_db_path
+
+    return resolve_short_term_db_path(getattr(args, "stm_path", None))
+
+
+def _task_index_path(args: argparse.Namespace) -> Path:
+    """Task 索引库路径(默认 ``data/memory/task_index.db``)。"""
+    from smartbutler.emotion.memory.paths import resolve_task_index_db_path
+
+    return resolve_task_index_db_path(getattr(args, "task_index_path", None))
+
+
 def _try_build_llm() -> Any | None:
     """尽力建一个 LLM 实例,失败返回 None(调用方降级)。
 
@@ -70,8 +98,8 @@ def _try_build_llm() -> Any | None:
     返回 None 时 :class:`LLMSummarizer` 自动退化为拼接兜底。
     """
     try:
-        from smartbutler.config.llm import load_llm_settings
         from smartbutler.capabilities.llm.factory import create_llm
+        from smartbutler.config.llm import load_llm_settings
 
         return create_llm(load_llm_settings())
     except Exception as e:  # noqa: BLE001
@@ -82,7 +110,7 @@ def _try_build_llm() -> Any | None:
 def cmd_list_deleted(args: argparse.Namespace) -> int:
     """list-deleted: 列出软删除的事实(支持 --by-age 分桶显示)。"""
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     # --by-age 优先走分桶
     if args.by_age:
@@ -152,7 +180,7 @@ def _print_age_buckets(vs: VacuumService, level: str, header: str = "") -> int:
 def cmd_age_summary(args: argparse.Namespace) -> int:
     """age-summary: 按软删除时长分桶统计(快速看有多少"该清"的了)。"""
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     return _print_age_buckets(vs, args.level)
 
@@ -175,7 +203,7 @@ def cmd_purge_before(args: argparse.Namespace) -> int:
         )
         return 2
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     # 先 dry-run 报告
     if args.dry_run:
@@ -191,7 +219,7 @@ def cmd_purge_before(args: argparse.Namespace) -> int:
             print(f"   [{age}] {it.key}: {it.content[:60]}")
         if len(items) > 10:
             print(f"   ... and {len(items) - 10} more")
-        print(f"\nPass --no-dry-run --confirm yes to apply.")
+        print("\nPass --no-dry-run --confirm yes to apply.")
         return 0
     # 真跑
     print(
@@ -220,7 +248,7 @@ def cmd_purge_archived(args: argparse.Namespace) -> int:
         )
         return 2
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     if args.dry_run:
         items = archive.list_all(older_than_days=args.older_than_days, limit=50_000)
@@ -233,7 +261,7 @@ def cmd_purge_archived(args: argparse.Namespace) -> int:
             print(f"   [{arc_at}] {it.key}: {it.content[:60]}")
         if len(items) > 10:
             print(f"   ... and {len(items) - 10} more")
-        print(f"\nPass --no-dry-run --confirm yes to apply.")
+        print("\nPass --no-dry-run --confirm yes to apply.")
         return 0
     print(
         f"Purging all archived items older than {args.older_than_days} days..."
@@ -252,7 +280,7 @@ def cmd_purge_archived(args: argparse.Namespace) -> int:
 def cmd_stats(args: argparse.Namespace) -> int:
     """stats: 显示容量统计。"""
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     stats = vs.vacuum_stats()
     print("Memory stats:\n")
@@ -282,19 +310,19 @@ def cmd_stats(args: argparse.Namespace) -> int:
     elif stats['deleted_recoverable'] > 0 or stats['archived'] > 0:
         to_clean = stats['deleted_recoverable'] + stats['archived']
         print(f"  💡 {to_clean} soft-deleted/archived items pending cleanup.")
-        print(f"     Run `memory_cli age-summary` to see what to purge.")
+        print("     Run `memory_cli age-summary` to see what to purge.")
     return 0
 
 
 def cmd_vacuum(args: argparse.Namespace) -> int:
     """vacuum: 跑一次 vacuum。"""
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     dry = args.dry_run
     print(f"Running vacuum (dry_run={dry})...")
     report = vs.vacuum_once(dry_run=dry)
-    print(f"\nVacuum report:")
+    print("\nVacuum report:")
     print(f"  scanned_total    {report.scanned_total:>6}")
     print(f"  to_archive       {report.to_archive:>6}")
     print(f"  to_purge         {report.to_purge:>6}")
@@ -323,7 +351,7 @@ def cmd_purge(args: argparse.Namespace) -> int:
         )
         return 2
     store = _build_store(args)
-    archive = ArchiveStore(Path(args.archive_path))
+    archive = ArchiveStore(_archive_path(args))
     vs = VacuumService(store=store, archive=archive, embedder=None)
     ok = vs.purge_now(args.key, confirm=args.confirm)
     if ok:
@@ -418,10 +446,11 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
         # 🆕 2026-10-12:CLI dry_run 与正式 schedule 行为分离
         # - schedule consolidate():[本地昨日 00:00, 本地今日 00:00) 锁死
         # - CLI dry_run          :[本地昨日 00:00, 当前) 扫到当下,方便手工测试
-        from zoneinfo import ZoneInfo as _ZI
-        _LOCAL_TZ = _ZI("Asia/Shanghai")
+        from zoneinfo import ZoneInfo
+
+        local_tz = ZoneInfo("Asia/Shanghai")
         now_utc = datetime.now(UTC)
-        now_local = now_utc.astimezone(_LOCAL_TZ)
+        now_local = now_utc.astimezone(local_tz)
         lvl = ConsolidationLevel(level)
         window = c._resolve_window(lvl, now_utc)
         source_level = {
@@ -462,7 +491,7 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
     if report.errors:
         print(f"  errors               {len(report.errors):>6} 条(见 logs)")
     if report.new_keys:
-        print(f"\n  new_keys:")
+        print("\n  new_keys:")
         for nk in report.new_keys:
             print(f"    - {nk}")
     return 0
@@ -490,7 +519,33 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
 #   跟"长短期记忆"是不同子系统,所以默认不动。
 #   加 ``--include-task-index`` 才一并清(用户决策:
 #   "管家所有内部状态全清"才传这个开关)。
+#
+# 可选 [5]:data/graph.db(Phase 9 记忆图)——
+#   同样是独立子系统,默认不动,加 ``--include-graph`` 才一并清。
+#   ⚠️ 清图会连**声纹绑定关系**一起丢(节点上的 user_id / voice_bound),
+#      声纹库本身不受影响 —— 重新采集声纹后可再次绑定。
 # ===========================================================================
+
+
+def _resolve_graph_db_path(args: argparse.Namespace) -> Path:
+    """解析记忆图 SQLite 路径。
+
+    ⚠️ 必须走 ``graph/paths.py`` 的 :func:`resolve_graph_db_path` ——
+    那是运行时(``wiring.py``)与 CLI 的**单一事实来源**。
+    曾经两边各写一份,导致运行时落盘 ``data/memory/data/graph.db``,
+    CLI 却去找 ``data/graph.db``,清图命令找不到文件。
+    """
+    from smartbutler.emotion.memory.graph.paths import resolve_graph_db_path
+
+    raw = getattr(args, "graph_db_path", None)
+    if not raw:
+        try:
+            from smartbutler.config.memory import load_memory_settings
+
+            raw = load_memory_settings().graph_db_path
+        except Exception:  # noqa: BLE001
+            raw = "graph.db"
+    return resolve_graph_db_path(raw)
 
 
 def cmd_clear_all(args: argparse.Namespace) -> int:
@@ -526,7 +581,7 @@ def cmd_clear_all(args: argparse.Namespace) -> int:
     print("=" * 60)
     print(" clear-all: 计划清空的项")
     print("=" * 60)
-    print(f"  [1] 长期记忆 Qdrant collection")
+    print("  [1] 长期记忆 Qdrant collection")
     print(f"      collection = {collection!r}")
     print(f"      mode       = {'server' if long_url else 'embedded'}")
     if long_path is not None:
@@ -534,22 +589,32 @@ def cmd_clear_all(args: argparse.Namespace) -> int:
     if long_url is not None:
         print(f"      url        = {long_url}")
     print()
-    print(f"  [2] 长期记忆 archived SQLite 备份表")
-    archive_path = Path(args.archive_path)
+    print("  [2] 长期记忆 archived SQLite 备份表")
+    archive_path = _archive_path(args)
     print(f"      path       = {archive_path}")
     print()
-    print(f"  [3] 短期记忆 short-term SQLite")
-    stm_path = Path(args.stm_path)
+    print("  [3] 短期记忆 short-term SQLite")
+    stm_path = _stm_path(args)
     print(f"      path       = {stm_path}")
     if getattr(args, "include_task_index", False):
         print()
-        print(f"  [4] Task 切分索引 SQLite(6.5 task scheduler 状态)")
-        ti_path = Path(args.task_index_path)
+        print("  [4] Task 切分索引 SQLite(6.5 task scheduler 状态)")
+        ti_path = _task_index_path(args)
         print(f"      path       = {ti_path}")
     else:
         print()
-        print(f"  [ℹ️ ] Task 切分索引 (data/task_index.db) 默认不动。")
-        print(f"        加 --include-task-index 一并清空(同时清空 tasks / task_messages / _processed_cursor)。")
+        print(f"  [ℹ️ ] Task 切分索引 ({_task_index_path(args)}) 默认不动。")
+        print("        加 --include-task-index 一并清空(同时清空 tasks / task_messages / _processed_cursor)。")
+    if getattr(args, "include_graph", False):
+        print()
+        print("  [5] 记忆图 SQLite(Phase 9 人物关系图)")
+        gp = _resolve_graph_db_path(args)
+        print(f"      path       = {gp}")
+        print("      ⚠️  会一并丢失节点上的声纹绑定(user_id / voice_bound)。")
+    else:
+        print()
+        print(f"  [ℹ️ ] 记忆图 ({_resolve_graph_db_path(args)}) 默认不动。")
+        print("        加 --include-graph 一并清空(人物节点 / 关系边 / 抽取日志)。")
     print()
 
     if dry:
@@ -617,9 +682,11 @@ def cmd_clear_all(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             # 用 QdrantStorage 直接构造拿 _path(不需要构造 client)
-            from smartbutler.emotion.memory.long_term import create_long_term_store as _cls2  # noqa: F401
-            from smartbutler.storage.qdrant import QdrantStorage
             from smartbutler.config.base import PROJECT_ROOT
+            from smartbutler.emotion.memory.long_term import (
+                create_long_term_store as _cls2,  # noqa: F401
+            )
+            from smartbutler.storage.qdrant import QdrantStorage
             qp = (
                 Path(args.qdrant_path)
                 if args.qdrant_path
@@ -672,7 +739,7 @@ def cmd_clear_all(args: argparse.Namespace) -> int:
 
     # ----- 可选 [4]:Task 切分索引 -----
     if getattr(args, "include_task_index", False):
-        ti_path = Path(args.task_index_path)
+        ti_path = _task_index_path(args)
         print("[4/4] 清空 Task 切分索引 SQLite ...")
         if not ti_path.exists():
             print(f"      ℹ️  索引文件不存在,跳过:{ti_path}")
@@ -682,12 +749,31 @@ def cmd_clear_all(args: argparse.Namespace) -> int:
                 return 1
             print(f"      ✅ 删了 {n} 行")
 
+    # ----- 可选 [5]:记忆图 -----
+    if getattr(args, "include_graph", False):
+        gp = _resolve_graph_db_path(args)
+        print("[5/5] 清空记忆图 SQLite ...")
+        if not gp.exists():
+            print(f"      ℹ️  图库文件不存在,跳过:{gp}")
+        else:
+            from smartbutler.emotion.memory.graph.store import GraphStore
+
+            gs = GraphStore(gp)
+            c = gs.clear_all()
+            print(
+                f"      ✅ 删了 {c['entities']} 个节点 / "
+                f"{c['edges']} 条边 / {c['task_log']} 条抽取日志"
+            )
+            print("      ⚠️  声纹绑定关系已丢失(声纹库本身不受影响)")
+
     print()
     print("=" * 60)
+    cleared = ["长短期记忆"]
     if getattr(args, "include_task_index", False):
-        print(" ✅ clear-all 完成。所有长短期记忆 + Task 索引已清空。")
-    else:
-        print(" ✅ clear-all 完成。所有长短期记忆已清空(Task 索引未动)。")
+        cleared.append("Task 索引")
+    if getattr(args, "include_graph", False):
+        cleared.append("记忆图")
+    print(f" ✅ clear-all 完成。已清空:{' + '.join(cleared)}。")
     print("=" * 60)
     return 0
 
@@ -919,6 +1005,139 @@ def _wipe_sqlite(path: Path) -> int | None:
         return None
     finally:
         conn.close()
+
+
+def cmd_graph_clear(args: argparse.Namespace) -> int:
+    """graph-clear: 只清空记忆图(不动长短期记忆)。
+
+    与 ``clear-all --include-graph`` 的区别:这个**只**碰图库,
+    长期记忆(Qdrant)/短期记忆/archived 备份全都保留。
+
+    ⚠️ 会丢失节点上的**声纹绑定**(`user_id` / `voice_bound`)。
+    声纹库本身(``data/speakers.db``)不受影响 —— 重新采集后可再次绑定。
+    """
+    if args.confirm != "yes":
+        print(
+            "ERROR: --confirm must be 'yes' to proceed.\n"
+            "  Example: memory_cli graph-clear --confirm yes",
+            file=sys.stderr,
+        )
+        return 2
+
+    gp = _resolve_graph_db_path(args)
+    print("=" * 60)
+    print(" graph-clear: 计划清空的项")
+    print("=" * 60)
+    print("  记忆图 SQLite(Phase 9 人物关系图)")
+    print(f"      path = {gp}")
+    print("      ⚠️  节点上的声纹绑定(user_id / voice_bound)会一并丢失。")
+    print("      ℹ️  声纹库本身不受影响。")
+    print()
+
+    if args.dry_run:
+        print("⚠️  DRY RUN: 实际未执行。去掉 --dry-run 并加 --confirm yes 真跑。")
+        return 0
+
+    if not gp.exists():
+        print(f"      ℹ️  图库文件不存在,跳过:{gp}")
+        print("\n✅ 无需清理。")
+        return 0
+
+    from smartbutler.emotion.memory.graph.store import GraphStore
+
+    gs = GraphStore(gp)
+    before = gs.stats()
+    print(f"  清空前: {before['nodes']} 个节点 / {before['edges']} 条边")
+    c = gs.clear_all()
+    print(
+        f"      ✅ 删了 {c['entities']} 个节点 / "
+        f"{c['edges']} 条边 / {c['task_log']} 条抽取日志"
+    )
+    print()
+    print("=" * 60)
+    print(" ✅ graph-clear 完成。记忆图已清空(记忆库未动)。")
+    print("=" * 60)
+    return 0
+
+
+def cmd_graph_stats(args: argparse.Namespace) -> int:
+    """graph-stats: 记忆图规模体检(节点/边/活跃边/绑定数)。"""
+    from smartbutler.emotion.memory.graph.store import GraphStore
+
+    gp = _resolve_graph_db_path(args)
+    if not gp.exists():
+        print(f"Graph DB 不存在:{gp}")
+        print("  💡 图库在首次启用记忆图并抽取时会自动创建。")
+        return 0
+    gs = GraphStore(gp)
+    s = gs.stats()
+    size = gp.stat().st_size
+    print(f"Graph memory: {gp}\n")
+    print(f"  {'nodes':<26} {s['nodes']:>12,}")
+    print(f"  {'edges':<26} {s['edges']:>12,}")
+    print(f"  {'active_edges':<26} {s['active_edges']:>12,}")
+    print(f"  {'invalidated_edges':<26} {s['edges'] - s['active_edges']:>12,}")
+    print(f"  {'extracted_tasks':<26} {s['tasks']:>12,}")
+    print(f"  {'voice_bound_nodes':<26} {s['voice_bound_nodes']:>12,}")
+    print(f"  {'file_size':<26} {size:>12,} bytes  ({size / 1024:.1f} KB)")
+    return 0
+
+
+def cmd_graph_dump(args: argparse.Namespace) -> int:
+    """graph-dump: 翻出图里的节点与边(看"到底存了什么关系")。"""
+    from smartbutler.emotion.memory.graph.store import GraphStore
+
+    gp = _resolve_graph_db_path(args)
+    if not gp.exists():
+        print(f"Graph DB 不存在:{gp}")
+        return 0
+    gs = GraphStore(gp)
+
+    nodes = gs.list_nodes()
+    node_map = {n.node_id: n for n in nodes}
+    print(f"Graph dump: {gp}\n")
+    print(f"  {len(nodes)} node(s):\n")
+    for n in nodes[: args.limit]:
+        bound = "🔊" if n.voice_bound else "  "
+        print(f"  {bound} {n.node_id}")
+        print(f"      name={n.name!r} type={n.type} user_id={n.user_id or '-'}")
+        if n.aliases:
+            print(f"      aliases={n.aliases}")
+        if n.summary:
+            print(f"      summary={n.summary[: args.width]}")
+
+    # 边:直接读 sqlite(GraphStore 没有"列出全部边"的公开 API)
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{gp.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        sql = "SELECT * FROM graph_edges"
+        params: list[Any] = []
+        if args.only_active:
+            sql += " WHERE invalid_at IS NULL"
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(args.limit)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    print(f"\n  {len(rows)} edge(s):\n")
+    for r in rows:
+        src = node_map.get(r["source_id"])
+        tgt = node_map.get(r["target_id"])
+        src_name = src.name if src else r["source_id"]
+        tgt_name = tgt.name if tgt else r["target_id"]
+        dead = " [INVALID]" if r["invalid_at"] else ""
+        print(f"  {src_name} --[{r['relation_type']}]--> {tgt_name}{dead}")
+        print(f"      edge_id={r['edge_id'][:16]}… speaker={r['speaker'] or '-'}")
+        print(f"      fact: {r['fact'][: args.width]}")
+        print(
+            f"      valid_at={r['valid_at'] or '-'} "
+            f"invalid_at={r['invalid_at'] or '-'} "
+            f"task_ids={r['task_ids']}"
+        )
+    return 0
 
 
 def cmd_dump(args: argparse.Namespace) -> int:
@@ -1217,7 +1436,7 @@ def _msg_meta(msg: dict[str, Any]) -> str:
 
 def cmd_st_threads(args: argparse.Namespace) -> int:
     """stm-threads: 列出短期记忆里所有 thread + 各自的 checkpoint 数。"""
-    conn = _open_stm_db(Path(args.stm_path))
+    conn = _open_stm_db(_stm_path(args))
     try:
         rows = conn.execute(
             "SELECT thread_id, checkpoint_ns, COUNT(*) AS n, "
@@ -1232,7 +1451,7 @@ def cmd_st_threads(args: argparse.Namespace) -> int:
 
         total_ck = sum(r[2] for r in rows)
         total_wr = sum(write_counts.values())
-        print(f"Short-term memory: {args.stm_path}")
+        print(f"Short-term memory: {_stm_path(args)}")
         print(f"  threads(checkpoint groups)={len(rows)}  "
               f"checkpoints={total_ck}  writes={total_wr}\n")
         print(f"  {'thread_id':<44} {'ns':<10} {'ckpt':>6} {'writes':>7}")
@@ -1241,7 +1460,7 @@ def cmd_st_threads(args: argparse.Namespace) -> int:
                   f"{write_counts.get(tid, 0):>7}")
         if args.detail:
             print("\n  checkpoint_id range (每 thread 最新/最旧):")
-            for tid, ns, _n, mn, mx in rows:
+            for tid, _ns, _n, mn, mx in rows:
                 print(f"    {tid:<44} {mn[:24]} … {mx[:24]}")
         return 0
     finally:
@@ -1250,7 +1469,7 @@ def cmd_st_threads(args: argparse.Namespace) -> int:
 
 def cmd_st_dump(args: argparse.Namespace) -> int:
     """stm-dump: 全量翻出短期记忆里的对话消息流。"""
-    conn = _open_stm_db(Path(args.stm_path))
+    conn = _open_stm_db(_stm_path(args))
     try:
         sql = (
             "SELECT thread_id, checkpoint_ns, checkpoint_id, type, checkpoint "
@@ -1275,7 +1494,7 @@ def cmd_st_dump(args: argparse.Namespace) -> int:
             print("No checkpoints matched.")
             return 0
 
-        print(f"Short-term dump: {args.stm_path}")
+        print(f"Short-term dump: {_stm_path(args)}")
         print(f"  matched={len(rows)} checkpoint(s)\n")
 
         shown_msgs = 0
@@ -1314,11 +1533,10 @@ def cmd_st_dump(args: argparse.Namespace) -> int:
 
 def cmd_st_stats(args: argparse.Namespace) -> int:
     """stm-stats: 短期记忆容量体检(表/thread/消息数)。"""
-    import os
 
-    conn = _open_stm_db(Path(args.stm_path))
+    conn = _open_stm_db(_stm_path(args))
     try:
-        path = Path(args.stm_path)
+        path = _stm_path(args)
         size = path.stat().st_size if path.exists() else 0
         n_ck = conn.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0]
         n_wr = conn.execute("SELECT COUNT(*) FROM writes").fetchone()[0]
@@ -1394,7 +1612,7 @@ def cmd_st_raw(args: argparse.Namespace) -> int:
     """st-raw: 打印某个 checkpoint 的原始 state(排查用,深)。"""
     import json as _json
 
-    conn = _open_stm_db(Path(args.stm_path))
+    conn = _open_stm_db(_stm_path(args))
     try:
         row = conn.execute(
             "SELECT thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata "
@@ -1444,16 +1662,32 @@ def main(argv: list[str] | None = None) -> int:
         "--vector-size", type=int, default=1024, help="向量维度"
     )
     parser.add_argument(
-        "--archive-path", default="data/deleted_archive.db",
-        help="archived SQLite 备份表路径",
+        "--archive-path", default=None,
+        help=(
+            "archived SQLite 备份表路径。"
+            "默认 data/memory/deleted_archive.db(与运行时一致)"
+        ),
     )
     parser.add_argument(
-        "--stm-path", default="data/short_term.db",
-        help="短期记忆 SQLite 路径(短期记忆子命令用)",
+        "--stm-path", default=None,
+        help=(
+            "短期记忆 SQLite 路径(短期记忆子命令用)。"
+            "默认 data/memory/short_term.db(与运行时一致)"
+        ),
     )
     parser.add_argument(
-        "--task-index-path", default="data/task_index.db",
-        help="Task 切分索引 SQLite 路径(clear-all --include-task-index 用)",
+        "--task-index-path", default=None,
+        help=(
+            "Task 切分索引 SQLite 路径(clear-all --include-task-index 用)。"
+            "默认 data/memory/task_index.db(与运行时一致)"
+        ),
+    )
+    parser.add_argument(
+        "--graph-db-path", default=None,
+        help=(
+            "记忆图 SQLite 路径(Phase 9)。默认读 "
+            "SMARTBUTLER_MEMORY_GRAPH_DB_PATH,相对路径挂到 data/memory/ 下。"
+        ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1739,7 +1973,59 @@ def main(argv: list[str] | None = None) -> int:
             "默认不动,需显式 opt-in"
         ),
     )
+    p_clear.add_argument(
+        "--include-graph", dest="include_graph",
+        action="store_true", default=False,
+        help=(
+            "额外清空记忆图 data/graph.db(Phase 9 人物节点 / 关系边 / 抽取日志)。"
+            "默认不动,需显式 opt-in。"
+            "⚠️ 会一并丢失节点上的声纹绑定(user_id / voice_bound)"
+        ),
+    )
     p_clear.set_defaults(func=cmd_clear_all)
+
+    # ===== 记忆图(Phase 9)=====
+
+    # graph-clear
+    p_gc = subparsers.add_parser(
+        "graph-clear",
+        help="只清空记忆图(人物节点/关系边/抽取日志),不动长短期记忆",
+    )
+    p_gc.add_argument(
+        "--confirm", default="no", choices=["yes", "no"],
+        help="必须是 'yes' 才执行",
+    )
+    p_gc.add_argument(
+        "--dry-run", dest="dry_run", action="store_true", default=True,
+        help="(默认) 只显示会清什么,不动数据",
+    )
+    p_gc.add_argument(
+        "--no-dry-run", dest="dry_run", action="store_false",
+        help="真跑(慎用!清空后无法恢复)",
+    )
+    p_gc.set_defaults(func=cmd_graph_clear)
+
+    # graph-stats
+    p_gs = subparsers.add_parser(
+        "graph-stats", help="记忆图规模体检(节点/边/活跃边/声纹绑定数)",
+    )
+    p_gs.set_defaults(func=cmd_graph_stats)
+
+    # graph-dump
+    p_gd = subparsers.add_parser(
+        "graph-dump", help="翻出记忆图里的节点与关系边(看存了什么)",
+    )
+    p_gd.add_argument(
+        "--limit", type=int, default=50, help="最多显示多少条边(默认 50)",
+    )
+    p_gd.add_argument(
+        "--width", type=int, default=120, help="fact 截断宽度(默认 120)",
+    )
+    p_gd.add_argument(
+        "--all", dest="only_active", action="store_false", default=True,
+        help="连已失效的边一起显示(默认只显示活跃边)",
+    )
+    p_gd.set_defaults(func=cmd_graph_dump)
 
     args = parser.parse_args(argv)
     return args.func(args)

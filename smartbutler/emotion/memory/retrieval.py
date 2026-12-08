@@ -9,11 +9,12 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from typing import Any
 
 from smartbutler.capabilities.embedding.base import Embedder, EmbedderError
 from smartbutler.emotion.memory.importance import ImportanceScorer
+from smartbutler.emotion.memory.levels import parse_user_tag
 from smartbutler.emotion.memory.long_term import LongTermStore
 from smartbutler.utils.logging import get_logger
 
@@ -47,6 +48,18 @@ class RetrievalHit:
 class MemoryRetriever:
     """``remember`` + ``recall`` + 衰减重排序。"""
 
+    #: 🆕 2026-12-05: **说话人亲和度加权系数**。
+    #:
+    #: 当前说话人自己说的 fact,排序分乘这个系数(>1 = 排前面)。
+    #:
+    #: 为什么需要:用户问"我同事是谁"时,语义最像的往往是**别人**说的
+    #: "我同事张伟" —— 别人的"我"不是用户的"我"。不加权的话,
+    #: LLM 拿到的第一条就是别人的记忆 → 跨说话人串台。
+    #:
+    #: 为什么是加权不是过滤:别人的记忆**也有价值**
+    #: (女主人当然该知道丈夫的同事是谁),只是不该排在用户自己的前面。
+    _SPEAKER_BOOST = 1.5
+
     def __init__(
         self,
         store: LongTermStore,
@@ -71,6 +84,9 @@ class MemoryRetriever:
         tags: list[str] | None = None,
         source: str = "",
         importance: float | None = None,
+        # 🆕 7.4 多模态扩展位(Qdrant payload schema-less,默认 None 不存字段)
+        image_ref: str | None = None,
+        audio_ref: str | None = None,
     ) -> str:
         """存一条长期记忆。返回 key。
 
@@ -79,6 +95,10 @@ class MemoryRetriever:
             tags: 标签列表(可选)。
             source: 说话人/来源,会自动追加到 tags 方便 recall 过滤。
             importance: 显式指定重要性,None 则自动启发式评分。
+            image_ref: 🆕 7.4 原始图片文件路径(7.8 CameraAdapter 传入,
+                7.9 启动时由 EmbeddingGemma2Embedder 补 image_embedding)。
+                None = 不存字段(Qdrant payload 不出现 image_ref)。
+            audio_ref: 🆕 7.4 原始音频文件路径(7.6 VoiceAdapter 传入,同上)。
         """
         if not content or not content.strip():
             raise ValueError("content 不能为空")
@@ -94,12 +114,21 @@ class MemoryRetriever:
         all_tags = list(tags or [])
         if source:
             all_tags.append(f"source:{source}")
+        # 🆕 7.4 多模态 tag(7.9 召回时按 modality_tags 过滤)
+        if image_ref is not None:
+            all_tags.append("modality:image")
+        if audio_ref is not None:
+            all_tags.append("modality:audio")
         key = self._make_key(source)
-        # 写存储
+        # 写存储(透传 image_ref / audio_ref,store_memory 已支持 7.4 多模态字段)
         self._store.store_memory(
             key, emb, content, importance=score, tags=all_tags,
+            image_ref=image_ref, audio_ref=audio_ref,
         )
-        logger.debug("retriever.remember key=%s score=%.2f", key, score)
+        logger.debug(
+            "retriever.remember key=%s score=%.2f image_ref=%s audio_ref=%s",
+            key, score, image_ref, audio_ref,
+        )
         return key
 
     async def recall(
@@ -111,6 +140,7 @@ class MemoryRetriever:
         tag: str | None = None,
         now: datetime | None = None,
         min_score: float = 0.0,
+        speaker: str = "",
     ) -> list[dict[str, Any]]:
         """召回相关记忆,按 ``重要性 + 时间衰减`` 重排序。
 
@@ -124,6 +154,8 @@ class MemoryRetriever:
             min_score: 相似度下限(作用在**归一化后**的 raw_norm,0-1)。
                 低于此值的候选直接丢弃,避免"库里只剩弱相关条目"时
                 把噪声当结果返回(默认 0.0 = 不额外过滤,向后兼容)。
+            speaker: 🆕 2026-12-05,当前说话人的 user_id。
+                用于**说话人亲和度加权**(见 ``_SPEAKER_BOOST``)。
         """
         if not query or not query.strip():
             return []
@@ -140,7 +172,7 @@ class MemoryRetriever:
             return []
         now = now or datetime.now(UTC)
         # 客户端重排:用 importance + 时间衰减 + 原始相似度
-        ranked: list[RetrievalHit] = []
+        ranked: list[dict[str, Any]] = []
         for h in hits:
             created_str = h.get("created_at", "")
             try:
@@ -181,7 +213,24 @@ class MemoryRetriever:
                 continue
             # 综合:similarity(0-1) * time_decay(0-1) * importance_weight(0.5-1.0)
             final = raw_norm * decay * (0.5 + importance / 2.0)
-            ranked.append(RetrievalHit(
+            # 🆕 2026-12-05: **说话人亲和度加权**。
+            #
+            # 为什么需要(实测踩到的真实缺陷,多人场景):
+            #   女主人问"我同事是谁" → 向量召回命中的是**丈夫**说的
+            #   "我同事张伟是后端工程师"(语义最像"同事")。
+            #   丈夫自己的记忆里没有"同事" → LLM 只看到这一条,
+            #   就把丈夫的同事当成了女主的同事 → **跨说话人串台**。
+            #
+            # 事实的归属是**客观的**(`user:` tag = 说话人),所以
+            # 排序时就应该用上:当前说话人自己说的,相关性更贴近"我的"。
+            #
+            # ⚠️ 不是**过滤**而是**加权** —— 别人的记忆仍有价值
+            # (女主人也该知道丈夫的同事是谁),只是排在后面。
+            if speaker:
+                owner = parse_user_tag(h.get("tags", []) or [])
+                if owner == speaker:
+                    final *= self._SPEAKER_BOOST
+            hit = RetrievalHit(
                 key=h["key"],
                 content=h.get("content", ""),
                 raw_score=float(h.get("score", 0.0)),
@@ -189,9 +238,18 @@ class MemoryRetriever:
                 tags=list(h.get("tags", [])),
                 created_at=created_at,
                 final_score=final,
-            ))
-        ranked.sort(key=lambda x: x.final_score, reverse=True)
-        return [h.to_dict() for h in ranked[:k]]
+            ).to_dict()
+            # 🆕 2026-11-04: 时间语义透传给上层(LLM 渲染 / 失效判定要用)。
+            #
+            # 为什么透传而不是让上层再解析 tags:
+            # 上层要判断"这条事实在**当前**是否成立",那是**热路径**
+            # (每次召回都跑),多一层字符串解析不划算。
+            for f in ("valid_at", "invalid_at", "invalidates"):
+                if f in h:
+                    hit[f] = h[f]
+            ranked.append(hit)
+        ranked.sort(key=lambda x: x["score"], reverse=True)
+        return ranked[:k]
 
     @staticmethod
     def _make_key(source: str) -> str:

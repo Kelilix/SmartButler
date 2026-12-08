@@ -24,9 +24,10 @@ Phase 6.4 P1 升级(用户决策):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from typing import Any
 
+from smartbutler.emotion.memory.levels import CATEGORY_LABELS
 from smartbutler.emotion.memory.task_boundary import (
     BoundaryResult,
     TaskBoundaryDetector,
@@ -49,6 +50,23 @@ class ThreadSummary:
     last_timestamp: datetime | None
     total_turns: int              # 消息数(过滤 system 后)
     last_task_summary: str = ""   # 上一个 task 的摘要(由 view 算)
+    # 🆕 2026-12-05: task 类别(booking / chitchat / web_parse / ...)
+    #
+    # ## 为什么需要
+    #
+    # 实测(黄金用例 task_with_chitchat)——
+    #   用户:"明天出差,帮我订票" → "对了今天周几" → "帮我看看明天天气"
+    #   问  :"我明天要办几件事"
+    #   管家答:"两件:出差、查看明日天气"   ← **闲聊/临时查询被算成一件正事**
+    #
+    # 根因:短期块的"已完成 task 摘要"里三条**长得一模一样**,
+    # LLM 分不出哪条是"要办的事"。而客观分类**本来就有** ——
+    # 任务分类器给每个 task 都打了 category。
+    #
+    # ⚠️ 注意 ``chitchat_done`` 和 ``completed`` 是按**状态**分的,
+    # 按**类别**分的是另一回事 —— 查天气(category=web_parse)状态是
+    # ``completed``,所以它落在"已完成 task 摘要"里,和订票并列。
+    category: str = ""
 
 
 @dataclass
@@ -398,6 +416,8 @@ class ShortTermView:
             last_assistant_message=(t.summary or t.title)[:200],
             last_timestamp=t.end_ts or t.start_ts,
             total_turns=self._task_index.count_messages(t.task_id),  # type: ignore[union-attr]
+            # 🆕 2026-12-05: 把客观分类带出去(见 ThreadSummary.category 注释)
+            category=getattr(t, "category", "") or "",
         )
 
     # ---- 老路径(无 task_index) ----
@@ -558,8 +578,18 @@ def build_short_term_prompt_block(window: TaskWindow) -> str:
             user = s.last_user_message
             if len(user) > 80:
                 user = user[:77] + "..."
+            # 🆕 2026-12-05: 标出 task 类别。
+            #
+            # 实测(黄金用例 task_with_chitchat):三条 task 摘要长得一模一样,
+            # LLM 把"查天气"(category=web_parse)和"订票"(category=booking)
+            # 并列成"两件正事" → 闲聊/临时查询污染了任务清单。
+            #
+            # ⚠️ ``chitchat_done`` 与 ``completed`` 是按**状态**分的;
+            # 按**类别**分才能识别"查天气"这种落进 completed 的临时查询。
+            cat = CATEGORY_LABELS.get(s.category, "")
+            cat_part = f" · {cat}" if cat else ""
             parts.append(
-                f"- thread={s.thread_id[:16]} · 标题:{user!r} · 最终答复:{asst!r}"
+                f"- thread={s.thread_id[:16]}{cat_part} · 标题:{user!r} · 最终答复:{asst!r}"
             )
     # 🆕 Phase 6.4 P2: 闲聊 task 摘要(用户决策:固定条数,默认 30)
     if window.chitchat_task_summaries:

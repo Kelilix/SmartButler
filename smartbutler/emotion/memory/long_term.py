@@ -24,10 +24,15 @@ Phase 6.3 扩展(本文件新增):
 
 from __future__ import annotations
 
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartbutler.emotion.memory.levels import (
+    INVALIDATES_TAG,
+    parse_invalid_at,
+    parse_valid_at,
+)
 from smartbutler.storage.base import StorageError
 from smartbutler.storage.qdrant import QdrantStorage
 from smartbutler.utils.logging import get_logger
@@ -47,6 +52,12 @@ PAYLOAD_DELETED_AT = "deleted_at"          # iso 字符串
 PAYLOAD_DELETED_REASON = "deleted_reason"  # ForgetReason.value
 PAYLOAD_CREATED_AT = "created_at"          # iso 字符串
 PAYLOAD_SOURCE_KEYS = "source_keys"        # 升格溯源,list[str]
+# 🆕 7.4 多模态扩展位(7.9 启动时由 EmbeddingGemma2Embedder 补 image_embedding)
+PAYLOAD_IMAGE_REF = "image_ref"            # 7.8 写入(可选),7.9 多模态 embedding 用
+PAYLOAD_AUDIO_REF = "audio_ref"            # 7.6 写入(可选),7.9 多模态 embedding 用
+PAYLOAD_IMAGE_EMBEDDING = "image_embedding"  # list[float] 序列化(7.9 启动时补,7.4 留位)
+PAYLOAD_EMBEDDING_MODEL = "embedding_model"  # 记录哪个模型生成的 embedding(如 "embeddinggemma-2")
+# 7.4 兼容性:旧 payload 没有这 4 字段也 OK,业务层读不到就当 None
 
 
 class LongTermStore:
@@ -84,8 +95,17 @@ class LongTermStore:
         level: str | None = None,
         source_keys: list[str] | None = None,
         created_at: datetime | None = None,
+        # 🆕 7.4 多模态扩展位(Qdrant payload schema-less,默认 None,7.9 启动时由
+        # EmbeddingGemma2Embedder 补 image_embedding + embedding_model)。
+        # - image_ref / audio_ref:7.6/7.8 写入原始文件路径(可选,不强约束)
+        # - image_embedding:bytes 或 list[float](7.4 留位,7.9 启动时补)
+        # - embedding_model:str,记录哪个模型生成的 image_embedding
+        image_ref: str | None = None,
+        audio_ref: str | None = None,
+        image_embedding: bytes | list[float] | None = None,
+        embedding_model: str | None = None,
     ) -> None:
-        """存一条记忆(P0 + 6.3 字段)。
+        """存一条记忆(P0 + 6.3 字段 + 7.4 多模态扩展位)。
 
         Args:
             key: 唯一 key(常用"user:xxx:fact:yyy")。
@@ -96,6 +116,11 @@ class LongTermStore:
             level: 6.3 新增,4 层分片之一(daily/weekly/monthly/permanent),None = 不打 level tag。
             source_keys: 6.3 新增,升格溯源(本 fact 由哪些源 fact 升格而来)。
             created_at: 6.3 新增,创建时间(默认 = now UTC)。
+            image_ref: 🆕 7.4 原始图片文件路径(7.8 CameraAdapter 传入,7.9 多模态 embedding 用)。
+            audio_ref: 🆕 7.4 原始音频文件路径(7.6 VoiceAdapter 传入,7.9 多模态 embedding 用)。
+            image_embedding: 🆕 7.4 多模态向量(7.9 启动时由 EmbeddingGemma2Embedder 补;
+                7.4-7.8 传 None,Qdrant payload 不存这个字段)。
+            embedding_model: 🆕 7.4 embedding 模型名(如 "embeddinggemma-2",7.9 启动时写)。
         """
         ts = (created_at or datetime.now(UTC)).isoformat()
         payload: dict[str, Any] = {
@@ -108,10 +133,21 @@ class LongTermStore:
             payload[PAYLOAD_LEVEL] = level
         if source_keys is not None:
             payload[PAYLOAD_SOURCE_KEYS] = list(source_keys)
+        # 🆕 7.4 多模态字段(Qdrant payload schema-less,None = 不写字段)
+        if image_ref is not None:
+            payload[PAYLOAD_IMAGE_REF] = str(image_ref)
+        if audio_ref is not None:
+            payload[PAYLOAD_AUDIO_REF] = str(audio_ref)
+        if image_embedding is not None:
+            # list[float] 序列化(list → JSON,Qdrant 会自动处理)
+            payload[PAYLOAD_IMAGE_EMBEDDING] = list(image_embedding)
+        if embedding_model is not None:
+            payload[PAYLOAD_EMBEDDING_MODEL] = str(embedding_model)
         self._q.upsert_with_vector(key, embedding, payload)
         logger.debug(
-            "long_term.store key=%s importance=%.2f level=%s tags=%s",
-            key, importance, level, tags or [],
+            "long_term.store key=%s importance=%.2f level=%s tags=%s"
+            " image_ref=%s audio_ref=%s",
+            key, importance, level, tags or [], image_ref, audio_ref,
         )
 
     def search_memory(
@@ -172,6 +208,29 @@ class LongTermStore:
                 row["deleted_reason"] = payload[PAYLOAD_DELETED_REASON]
             if PAYLOAD_SOURCE_KEYS in payload:
                 row["source_keys"] = payload[PAYLOAD_SOURCE_KEYS]
+            # 🆕 2026-11-04: 时间语义透传。
+            #
+            # 时间信息存在 tags 里(tag 体系),但为了让召回层(LLM 渲染、
+            # 失效判定)不用每次都去解析 tag 字符串,这里额外透传一份
+            # 结构化的便捷字段。tags 仍然是权威来源,这份是派生缓存。
+            valid_at = parse_valid_at(payload.get(PAYLOAD_TAGS, []) or [])
+            if valid_at:
+                row["valid_at"] = valid_at
+            invalid_at = parse_invalid_at(payload.get(PAYLOAD_TAGS, []) or [])
+            if invalid_at:
+                row["invalid_at"] = invalid_at
+            if INVALIDATES_TAG in (payload.get(PAYLOAD_TAGS, []) or []):
+                row["invalidates"] = True
+            # 🆕 7.4 多模态字段透传(Qdrant payload schema-less,没有这些字段时
+            # 不在 row 里出现,业务层 .get() 兜底 → None)
+            if PAYLOAD_IMAGE_REF in payload:
+                row["image_ref"] = payload[PAYLOAD_IMAGE_REF]
+            if PAYLOAD_AUDIO_REF in payload:
+                row["audio_ref"] = payload[PAYLOAD_AUDIO_REF]
+            if PAYLOAD_IMAGE_EMBEDDING in payload:
+                row["image_embedding"] = payload[PAYLOAD_IMAGE_EMBEDDING]
+            if PAYLOAD_EMBEDDING_MODEL in payload:
+                row["embedding_model"] = payload[PAYLOAD_EMBEDDING_MODEL]
             out.append(row)
         return out
 
@@ -310,6 +369,7 @@ class LongTermStore:
         *,
         include_deleted: bool = False,
         limit: int = 10_000,
+        only_unleveled: bool = False,
     ) -> list[dict[str, Any]]:
         """列某 level 的所有记忆(运维/审计用)。
 
@@ -317,16 +377,64 @@ class LongTermStore:
             level: "daily"/"weekly"/"monthly"/"permanent",None = 全部。
             include_deleted: True = 含软删除条目(配合 list_deleted 用)。
             limit: 最多返多少条(Qdrant scroll 默认 10000)。
+            only_unleveled: True = 只返回**payload 里没有 level 字段**的条目。
+
+                🆕 2026-11-04:修「日汇总重复压缩」bug 用的。
+
+                背景:``level=None`` 表示"不过滤 → 滚动全表"。而
+                :meth:`~smartbutler.emotion.memory.consolidation.Consolidator._scan`
+                在 DAILY 层级传 ``source_level=None``,本意是"扫**没有 level 字段**
+                的原始 fact"(``store_memory`` 在 ``level=None`` 时压根不写该 key)。
+                但旧实现把"无 level 字段"等同于"全表",
+                于是上一轮生成的日报/周报/月报本身也被扫进来 ——
+
+                    昨天 03:00 生成的日报,created_at 落在今天的时间窗内
+                    → 今天 03:00 又被当成源 fact 压缩一遍
+                    → 日复一日,越滚越大,归属标签也被层层重写。
+
+                修法:daily 层级显式要求"没有 level 字段"。
+
+                为什么用 ``IsEmptyCondition`` 而不是 ``MatchValue(value="")``:
+                ``MatchValue(value="")`` 匹配的是"level 字段的值等于空串",
+                而我们要的是"level 字段压根不存在"。IsEmptyCondition 语义精确。
+
+                ⚠️ 实测(Qdrant 1.19 本地模式):``IsEmptyCondition`` 只匹配
+                "key 缺失",**不**匹配"key 存在但值为空串"。所以 ``level=""``
+                会被排除 —— 这与客户端 ``has_level`` 判断一致,两侧不冲突。
+                (生产代码里 ``store_memory`` 只在 ``level is not None`` 时才写
+                这个字段,所以不会有 ``level=""`` 的条目。)
 
         Returns:
-            [{"key": ..., "created_at": ..., "deleted": ..., "importance": ..., "level": ..., "content": ...}, ...]
+            [{"key": ..., "created_at": ..., "deleted": ..., "importance": ...,
+              "level": ..., "content": ..., "tags": [...]}, ...]
+
+            🆕 2026-11-02: 新增 ``tags`` —— 归属信息(user:/task:/participants:)
+            存在 tags 里,升格层要靠它按主体分桶、按 task 分段。
         """
+        from qdrant_client.models import IsEmptyCondition, PayloadField
+
         from smartbutler.storage.qdrant import FieldCondition, Filter, MatchValue
+
         if not self._q._client.collection_exists(self._q.collection):
             return []
-        must: list[FieldCondition] = []
+        must: list[Any] = []
         if level is not None:
             must.append(FieldCondition(key=PAYLOAD_LEVEL, match=MatchValue(value=level)))
+        if only_unleveled:
+            # 🆕 "payload 里没有 level 这个 key" —— IsEmptyCondition 是
+            # **Filter 级**的条件(不是 FieldCondition 内的一个字段),
+            # 所以要直接放进 must。
+            #
+            # ⚠️ 语义陷阱:IsEmptyCondition 表示"**这个 key 不存在**",
+            # 所以必须放在 **must** 里(要求它为空 = 要求它不存在)。
+            # 放进 must_not 会变成"要求它存在",正好反了。
+            #
+            # 实测(Qdrant 1.19 本地模式):
+            #   must=[IsEmpty(level)]        → 只返回 payload 里没有 level key 的
+            #   must_not=[IsEmpty(level)]    → 只返回 level **存在**的(反了!)
+            must.append(
+                IsEmptyCondition(is_empty=PayloadField(key=PAYLOAD_LEVEL))
+            )
         scroll_filter = Filter(must=must) if must else None
         points, _ = self._q._client.scroll(
             collection_name=self._q.collection,
@@ -346,7 +454,18 @@ class LongTermStore:
                 "created_at": pl.get(PAYLOAD_CREATED_AT, ""),
                 "deleted": bool(pl.get(PAYLOAD_DELETED, False)),
                 "level": pl.get(PAYLOAD_LEVEL, ""),
+                # 🆕 2026-11-04: 显式标记"payload 里有没有 level 字段"。
+                #
+                # 为什么要这个:上面的 "level" 用了 ``.get(key, "")``,
+                # 把"字段不存在"和"字段存在但值为空串"折叠成了同一个 ""。
+                # 而 daily 升格需要区分这两者(前者=原始 fact,后者=分层条目)。
+                # 详见 Consolidator._scan 的说明。
+                "has_level": PAYLOAD_LEVEL in pl,
                 "content": pl.get(PAYLOAD_CONTENT, ""),
+                # 🆕 2026-11-02: 归属信息在 tags 里(user:/task:/participants:)。
+                # 升格(Consolidator)要按 user 分桶、按 task 分段,必须能读到这里 ——
+                # 之前不返回,导致升格时归属被丢弃(日报变成"无主"条目)。
+                "tags": list(pl.get(PAYLOAD_TAGS, []) or []),
             })
         return out
 
@@ -400,4 +519,9 @@ __all__ = [
     "PAYLOAD_DELETED_REASON",
     "PAYLOAD_CREATED_AT",
     "PAYLOAD_SOURCE_KEYS",
+    # 🆕 7.4 多模态扩展位(7.9 启动时由 EmbeddingGemma2Embedder 复用)
+    "PAYLOAD_IMAGE_REF",
+    "PAYLOAD_AUDIO_REF",
+    "PAYLOAD_IMAGE_EMBEDDING",
+    "PAYLOAD_EMBEDDING_MODEL",
 ]

@@ -36,6 +36,7 @@ EventTrigger 仅负责"调用路由 + 处理结果",不重复实现路由规则�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 
 from smartbutler.events.core.event import BaseEvent
 
@@ -70,6 +71,34 @@ class EventTrigger(ABC):
             否则总线 consumer 会被反复重试同一条事件
         """
         ...
+
+    async def handle_stream(self, event: BaseEvent) -> AsyncIterator[str] | None:
+        """🆕 2026-11-12:流式处理 —— 边生成边吐句子。
+
+        ## 为什么需要
+
+        实测(2026-11-11):LLM 首轮从请求到完整返回约 2100ms,
+        但**首 token 只要 ~300~500ms**。整段等完再播 = 白等 1.6 秒。
+
+        流式让第一句话说完就立刻合成音频开始播。
+
+        ## 默认实现:不支持流式
+
+        基类默认返回 ``None`` → 调用方回退到 ``handle()`` + 普通 ``push()``。
+        这样**不实现流式的 trigger 依然完全可用**,零破坏。
+
+        ## 实现约定
+
+        - 返回 ``None`` → 不支持流式(调用方回退)
+        - 返回一个异步迭代器 → 每次 yield 一句完整的话
+
+        Args:
+            event: 归一化后的事件。
+
+        Returns:
+            句子流迭代器;None = 不支持流式。
+        """
+        return None
 
     @abstractmethod
     async def should_handle(self, event: BaseEvent) -> bool:
