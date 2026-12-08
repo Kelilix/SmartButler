@@ -457,7 +457,17 @@ class AutoExtractHook:
                 if user_id:
                     user_ids.append(user_id)
             elif role in ("assistant", "ai"):
-                lines.append(f"[assistant] {content[:300]}")
+                # 🆕 2026-12-05: assistant 的文本**不进 fact**(同 _group_by_speaker)。
+                #
+                # 管家自己的话带着"您"(对当前用户说)这种指向性措辞,
+                # 存进 fact 会被召回成"某人的记忆里写着'您的同事是张伟'" ——
+                # LLM 读到会以为当前用户的同事就是张伟。
+                #
+                # 实测踩到的真实缺陷(多人场景黄金用例):跨说话人串台。
+                #
+                # 注意:tool 行不写是有另一个原因(embedding 噪声),
+                # 这里不写是因为**归属语义污染** —— 两者别混。
+                pass
             # 🆕 2026-10-12: **不再写入 tool 行**。
             #
             # 为什么:tool 的 content 是 HTTP 原始响应片段(如
@@ -537,7 +547,32 @@ class AutoExtractHook:
             elif role in ("assistant", "ai"):
                 # assistant 跟随上一位 user;若还没有 user,归 unknown 桶
                 bucket = buckets.setdefault(last_speaker, SpeakerBucket(user_id=last_speaker))
-                bucket.lines.append(f"[assistant] {content[:300]}")
+                # 🆕 2026-12-05: **不把 assistant 的回复存进 fact**。
+                #
+                # 为什么:assistant 的回复是**管家自己的话**,不是用户的陈述。
+                # 存进去有两个害处:
+                #
+                # 1. **污染归属语义** —— 管家回复时用的是"您"(对当前用户说),
+                #    一旦被当成 fact 存下来,召回时就变成了"某人的记忆里写着
+                #    '您的同事是张伟'" —— LLM 读到会以为**当前用户**的同事是张伟。
+                #
+                #    实测踩到的真实缺陷(多人场景黄金用例):
+                #    男主人说"我同事张伟",管家回复"记下了:张伟,**您的**同事"
+                #    → 这条 assistant 话被存进 fact
+                #    → 女主人问"我同事是谁",管家答"您的同事是张伟" —— 串台
+                #
+                #    注意:改成不存之后,即使 prompt 层面还有歧义,
+                #    "您的"这个**指向当前用户**的强信号也不存在了。
+                #
+                # 2. **信息冗余** —— 管家的话没有新信息,只增加 token 和噪声。
+                #
+                # 保留 assistant 行的唯一价值是"管家当时说了什么"这种审计需求,
+                # 而 task_messages 里本来就有完整对话,不需要复制进 fact。
+                #
+                # ⚠️ 但**归属判定不变**:assistant 消息仍然要落进上一位 user
+                # 的桶(否则这轮对话会跑到 unknown 桶,归属丢失)。
+                # 这就是上面 ``buckets.setdefault(...)`` 的作用 —— 它保证
+                # 桶存在(归属正确),只是不往里加文本。
         return buckets
 
     def _build_fact_tags(

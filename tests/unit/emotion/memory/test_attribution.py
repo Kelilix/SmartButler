@@ -164,7 +164,13 @@ async def test_attribution_is_speaker_not_mentioned_person(tmp_path: Path) -> No
 
 
 async def test_assistant_message_attaches_to_previous_speaker(tmp_path: Path) -> None:
-    """assistant 回复归给上一位 user(管家在回应谁)。"""
+    """assistant 回复归给上一位 user(管家在回应谁)。
+
+    🆕 2026-12-05:assistant 的**文本**不再进 fact(它是管家自己的话,
+    带着"您"这种指向当前用户的措辞,存进去会污染归属 —— 实测踩到过
+    跨说话人串台)。但**归属判定**不变:assistant 消息仍要算进
+    上一位 user 的桶(否则那轮对话会归到 unknown 桶,归属丢失)。
+    """
     task_index = TaskIndex(tmp_path / "tasks.db")
     facade = _make_facade()
     hook = AutoExtractHook(
@@ -184,9 +190,14 @@ async def test_assistant_message_attaches_to_previous_speaker(tmp_path: Path) ->
 
     assert facade.remember.await_count == 1
     tags = facade.remember.await_args.kwargs["tags"]
+    # 归属仍是 u_dad —— assistant 消息跟上了上一位 user
     assert parse_user_tag(tags) == "u_dad"
     content = facade.remember.await_args.args[0]
-    assert "[assistant] 好的,已订好" in content
+    # 用户原话保留
+    assert "订张票" in content
+    # ⚠️ 管家自己的话不进 fact
+    assert "[assistant]" not in content
+    assert "好的,已订好" not in content
 
 
 # ===========================================================================

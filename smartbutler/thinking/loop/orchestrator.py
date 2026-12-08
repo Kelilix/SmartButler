@@ -31,8 +31,18 @@ from smartbutler.agents.manager.manager import AgentManager
 from smartbutler.capabilities.llm.base import BaseLLM
 from smartbutler.capabilities.llm.langgraph_adapter import ButlerChatModelAdapter
 from smartbutler.capabilities.tools.registry import ToolRegistry
+from smartbutler.context.speaker_context import (
+    reset_current_speaker,
+    reset_current_utterance,
+    set_current_speaker,
+    set_current_utterance,
+)
 from smartbutler.events.core.event import BaseEvent
 from smartbutler.thinking.loop.graph import ButlerGraphBuilder
+from smartbutler.thinking.loop.nodes.decide import (
+    reset_user_name_resolver,
+    set_user_name_resolver,
+)
 from smartbutler.thinking.loop.proactive_loop import ProactiveLoop
 from smartbutler.thinking.loop.state import (
     DEFAULT_MAX_ITERATIONS,
@@ -176,6 +186,15 @@ class ButlerOrchestrator:
 
         # Phase 6.4 P1: 当前对话用户(由 ainvoke/astream 设置,build graph 时注入 prompt)
         self._current_user_id: str = ""
+        # 🆕 2026-12-05: 当前用户的**显示名**(如"李女士")。
+        #
+        # 为什么需要:记忆块每条前缀是 `- **[李女士 说]** ...`,
+        # 用的是**显示名**。如果 prompt 里只给 user_id("u_female"),
+        # LLM 对不上前缀 → 把别人的记忆当成当前用户的。
+        #
+        # 实测踩到的真实缺陷:妻子问"我同事是谁",管家把丈夫说的
+        # "我同事是张伟"当成了她自己的 —— 跨说话人串台。
+        self._current_user_name: str = ""
 
         # Phase 6.6: Personality(由 loader 解析 personality.md 注入,或 None 走默认人设)
         self._personality = personality
@@ -280,6 +299,64 @@ class ButlerOrchestrator:
         return self._current_memory_block or ""
 
     # ---------- Phase 6.6 : Personality 注入 ----------
+
+    def _user_name_resolver(self):
+        """返回一个 ``user_id → 显示名`` 的同步解析器。
+
+        🆕 2026-12-05:给 decide_node 的**指代改写**用。
+
+        为什么需要:历史里别人的发言写着"我同事张伟"、管家回复写着
+        "您的同事" —— 这些第二人称对**提问者**就是错的。
+
+        全局记忆原则下**不能**把别人的发言从历史里切掉,那等于按人隔离。
+        正确做法是把指代换成具体人名("张先生的同事")—— 信息全在,
+        但不会被误读成"您的"。
+
+        解析器来自 memory_facade 的 ``_name_resolver``(声纹库 display_name),
+        与记忆块前缀 ``- **[李女士 说]** ...`` 用的是同一套名字,
+        所以 LLM 能把改写后的文本和记忆块对上。
+
+        Returns:
+            解析器 callable,或 None(拿不到就不改写)。
+        """
+        facade = self._memory_facade
+        if facade is None:
+            return None
+        return getattr(facade, "_name_resolver", None)
+
+    def _resolve_current_user_name(self) -> str:
+        """解析当前用户的显示名(用于记忆前缀对齐)。
+
+        ⚠️ **为什么必须有**:记忆块里每条是 ``- **[李女士 说]** ...``,
+        用的是**显示名**。prompt 里如果只有 user_id("u_female"),
+        LLM 对不上前缀 → 把别人的记忆当成当前用户的。
+
+        实测踩到的真实缺陷:妻子问"我同事是谁",管家把丈夫说的
+        "我同事是张伟"当成她自己的 —— 跨说话人串台。
+
+        解析顺序:
+        1. 记忆 facade 的 ``_name_resolver``(声纹档案库)
+        2. 拿不到 → 空串(退回只给 user_id,老行为)
+
+        Returns:
+            显示名;拿不到返回 ""。
+        """
+        if not self._current_user_id:
+            return ""
+        if self._current_user_name:
+            return self._current_user_name
+        facade = self._memory_facade
+        if facade is None:
+            return ""
+        resolver = getattr(facade, "_name_resolver", None)
+        if resolver is None:
+            return ""
+        try:
+            name = resolver(self._current_user_id)
+        except Exception as e:  # noqa: BLE001
+            _logger.debug("orchestrator.name_resolver_failed err=%s", e)
+            return ""
+        return str(name) if name else ""
 
     def _build_personality_block_sync(self) -> str:
         """Phase 6.6:把 Personality 渲染成 system prompt 片段。
@@ -418,6 +495,7 @@ class ButlerOrchestrator:
             memory_block=memory_block,
             personality_block=personality_block,
             current_user_id=self._current_user_id,
+            current_user_name=self._current_user_name,
         )
         compiled = (
             self._graph_builder_factory.with_llm(self._chat_adapter)
@@ -560,6 +638,8 @@ class ButlerOrchestrator:
                 # 缓存不变,无需重建
         # 🆕 Phase 6.4 P1: 记录当前 user_id(供 _build_graph_builder 注入 session context)
         self._current_user_id = user_id
+        # 🆕 2026-12-05: 解析显示名(记忆前缀用显示名,得对上才能分清谁说的)
+        self._current_user_name = self._resolve_current_user_name()
 
         compiled = await self._ensure_graph_async()
         # 🆕 Phase 6.4 P1: per-message metadata — 写进 additional_kwargs
@@ -594,7 +674,29 @@ class ButlerOrchestrator:
             "current_user_name": current_user_name,
         }
         config: dict[str, Any] = {"configurable": {"thread_id": session_id}}
-        result = await compiled.ainvoke(initial_state, config=config)
+        # 🆕 2026-12-05: 设置**运行时说话人上下文**。
+        #
+        # 工具(如 resolve_person)需要知道"现在是谁在说话" ——
+        # 这是**客观事实**(声纹识别出的 user_id),不该让 LLM 填。
+        #
+        # 实测踩到的真实缺陷:男主人说"我同事张伟",LLM 调 resolve_person
+        # 时把 speaker 填成了"u_female" → 图里多出一条假边
+        # (张伟 --IS_COLLEAGUE_OF--> 李女士)→ 女主人问"我同事是谁"
+        # 管家答"您的同事是张伟" —— 串台。
+        #
+        # 用 contextvars 而不是普通全局变量:asyncio 里并发请求不会互相串。
+        speaker_token = set_current_speaker(user_id)
+        # 🆕 2026-12-06: 当前话语原文 —— 让工具能判断"这次调用是不是问句触发的"
+        # (见 ``resolve_person`` 的疑问句门槛)。
+        utterance_token = set_current_utterance(user_input)
+        # 🆕 2026-12-05: 指代改写用的名字解析器(全局记忆,不改可见性)
+        name_token = set_user_name_resolver(self._user_name_resolver())
+        try:
+            result = await compiled.ainvoke(initial_state, config=config)
+        finally:
+            reset_current_speaker(speaker_token)
+            reset_current_utterance(utterance_token)
+            reset_user_name_resolver(name_token)
         base_answer = _extract_final_content(result)
 
         # 链尾挂载点:Proactive 主动建议(默认 disabled,零影响)
@@ -650,6 +752,8 @@ class ButlerOrchestrator:
                 self._current_memory_block = ""
         # 🆕 Phase 6.4 P1: 记录当前 user_id(供 _build_graph_builder 注入 session context)
         self._current_user_id = user_id
+        # 🆕 2026-12-05: 解析显示名(记忆前缀用显示名,得对上才能分清谁说的)
+        self._current_user_name = self._resolve_current_user_name()
 
         compiled = await self._ensure_graph_async()
         # 🆕 Phase 6.4 P1: per-message metadata(同 ainvoke)
@@ -682,11 +786,24 @@ class ButlerOrchestrator:
             "current_user_name": current_user_name,
         }
         config: dict[str, Any] = {"configurable": {"thread_id": session_id}}
-        async for event in compiled.astream(initial_state, config=config, stream_mode="values"):
-            # event 是 state 字典
-            messages: Sequence[BaseMessage] = event.get("messages", [])
-            if messages:
-                yield messages[-1]
+        # 🆕 2026-12-05: 运行时说话人上下文(同 ainvoke)
+        speaker_token = set_current_speaker(user_id)
+        # 🆕 2026-12-06: 当前话语原文(同 ainvoke)
+        utterance_token = set_current_utterance(user_input)
+        # 🆕 2026-12-05: 指代改写用的名字解析器(全局记忆,不改可见性)
+        name_token = set_user_name_resolver(self._user_name_resolver())
+        try:
+            async for event in compiled.astream(
+                initial_state, config=config, stream_mode="values"
+            ):
+                # event 是 state 字典
+                messages: Sequence[BaseMessage] = event.get("messages", [])
+                if messages:
+                    yield messages[-1]
+        finally:
+            reset_current_speaker(speaker_token)
+            reset_current_utterance(utterance_token)
+            reset_user_name_resolver(name_token)
 
     async def astream_tokens(
         self,
@@ -753,6 +870,8 @@ class ButlerOrchestrator:
                 self._current_memory_block = ""
 
         self._current_user_id = user_id
+        # 🆕 2026-12-05: 解析显示名(记忆前缀用显示名,得对上才能分清谁说的)
+        self._current_user_name = self._resolve_current_user_name()
 
         compiled = await self._ensure_graph_async()
         effective_spoken_at = spoken_at or datetime.now(UTC)
@@ -782,32 +901,43 @@ class ButlerOrchestrator:
         }
         config: dict[str, Any] = {"configurable": {"thread_id": session_id}}
 
-        async for event in compiled.astream(
-            initial_state, config=config, stream_mode="messages"
-        ):
-            # event 形如 (message_chunk, metadata)
-            if isinstance(event, tuple) and len(event) == 2:
-                message = event[0]
-            else:
-                message = event
+        # 🆕 2026-12-05: 运行时说话人上下文(同 ainvoke)
+        speaker_token = set_current_speaker(user_id)
+        # 🆕 2026-12-06: 当前话语原文(同 ainvoke)
+        utterance_token = set_current_utterance(user_input)
+        # 🆕 2026-12-05: 指代改写用的名字解析器(全局记忆,不改可见性)
+        name_token = set_user_name_resolver(self._user_name_resolver())
+        try:
+            async for event in compiled.astream(
+                initial_state, config=config, stream_mode="messages"
+            ):
+                # event 形如 (message_chunk, metadata)
+                if isinstance(event, tuple) and len(event) == 2:
+                    message = event[0]
+                else:
+                    message = event
 
-            # ⚠️ 只取 AIMessage 的 content。
-            # ToolMessage(工具返回值)不能念出来。
-            if not isinstance(message, AIMessage):
-                continue
+                # ⚠️ 只取 AIMessage 的 content。
+                # ToolMessage(工具返回值)不能念出来。
+                if not isinstance(message, AIMessage):
+                    continue
 
-            content = message.content
-            if isinstance(content, str) and content:
-                yield content
-            elif isinstance(content, list):
-                # 多模态 content:取其中的 text 块
-                for block in content:
-                    if isinstance(block, str):
-                        yield block
-                    elif isinstance(block, dict) and block.get("type") == "text":
-                        text = block.get("text")
-                        if isinstance(text, str) and text:
-                            yield text
+                content = message.content
+                if isinstance(content, str) and content:
+                    yield content
+                elif isinstance(content, list):
+                    # 多模态 content:取其中的 text 块
+                    for block in content:
+                        if isinstance(block, str):
+                            yield block
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            text = block.get("text")
+                            if isinstance(text, str) and text:
+                                yield text
+        finally:
+            reset_current_speaker(speaker_token)
+            reset_current_utterance(utterance_token)
+            reset_user_name_resolver(name_token)
 
     # ---------- Phase 5+ : Proactive 主动循环入口 ----------
 

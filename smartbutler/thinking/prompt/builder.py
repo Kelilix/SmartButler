@@ -126,10 +126,37 @@ _PERSON_GRAPH_GUIDE = """\
 - 🚫 needs_confirmation 时不要自己选边，必须问用户、等第二轮。"""
 _SESSION_CONTEXT_TEMPLATE = """\
 ## 当前会话上下文
-- 当前对话用户: **{current_user_id}**
-- **重要**:你正在和【{current_user_id}】对话,不要把其他人说过的话当成眼前用户的身份。
-  历史记忆里每条都有 "[xxx 说]" 前缀,这是信息来源标记——如果前缀不是【{current_user_id}】,
-  那说明这条记忆是别人说的,与当前对话用户无关。"""
+- 当前对话用户: **{current_user_label}**
+- **重要**:你正在和【{current_user_label}】对话,不要把其他人说过的话当成眼前用户的身份。
+  历史记忆里每条都有 "[xxx 说]" 前缀,这是信息来源标记——如果前缀不是【{current_user_label}】,
+  那说明这条记忆是别人说的,与当前对话用户无关。
+
+### 记忆里的"我"指的是说话人,不是你
+
+这是最容易出错的地方,务必分清:
+
+- `- **[李女士 说]** 李女士的老公叫李建国` —— 这是**李女士**的老公,**不是你的**。
+- `- **[李女士 说]** 李女士的同事张伟是后端工程师` —— 这是**李女士**的同事。
+  **你本人没有这个同事**。
+
+### 回答"我的 X 是谁"这类问题时的铁律
+
+用户问"我的同事是谁""我的老公叫什么""我明天几点出发"时:
+
+1. **只从"以下是【当前用户】自己说过的"这一段里找答案。**
+2. 如果那一段里**没有**对应的信息 —— 就明确说没有,例如:
+   "您名下并无同事的记载。" / "您未曾提过有同事。"
+3. **绝对不要**从"以下是别人说的"那一段里取答案,再安到用户头上。
+   那段是**别人的私事**,只是让你知道有这么回事。
+
+⚠️ 实测踩过的坑:女主人问"我同事是谁",管家答"您的同事是张伟" ——
+张伟其实是**丈夫**的同事,女主人从没提过任何同事。
+这就是把别人的记忆当成了当前用户的。
+
+**如果当前用户自己的记忆里没有,而别人那里有** ——
+正确答法是"您没提过同事;不过张先生(别人)提过他有一位同事张伟"。
+
+判断方法:把记忆前缀和【{current_user_label}】对一下 —— 不一致就别当成用户自己的事。"""
 
 
 class ButlerPromptBuilder:
@@ -156,6 +183,7 @@ class ButlerPromptBuilder:
         memory_block: str = "",
         personality_block: str = "",
         current_user_id: str = "",
+        current_user_name: str = "",
     ) -> str:
         """组装管家 system prompt。
 
@@ -171,6 +199,16 @@ class ButlerPromptBuilder:
             current_user_id: 🆕 Phase 6.4 P1,当前对话用户的 user_id。
                 非空时在人格段后面注入会话上下文,告知 LLM 当前在和谁对话。
                 空 = 不注入(老行为向后兼容)。
+            current_user_name: 🆕 2026-12-05,当前用户的**显示名**(如"李女士")。
+
+                ⚠️ **为什么必须一起给**:记忆块的每条前缀是
+                `- **[李女士 说]** ...` —— 用的是**显示名**,
+                不是 user_id。如果上下文里只写 user_id("u_female"),
+                LLM 没法把前缀和"当前用户"对上 → 会把别人的记忆
+                当成当前用户的。
+
+                实测踩到的真实缺陷:妻子问"我同事是谁",
+                管家把丈夫说的"我同事是张伟"当成了她自己的 —— 串台。
 
         Returns:
             最终 system prompt 字符串。
@@ -183,7 +221,11 @@ class ButlerPromptBuilder:
             parts.append(_BUTLER_PERSONA)
 
         if current_user_id:
-            parts.append(_SESSION_CONTEXT_TEMPLATE.format(current_user_id=current_user_id))
+            # 标签 = 显示名 + user_id 两者都要 —— 让 LLM 能和记忆前缀对上
+            label = current_user_id
+            if current_user_name and current_user_name != current_user_id:
+                label = f"{current_user_name}（{current_user_id}）"
+            parts.append(_SESSION_CONTEXT_TEMPLATE.format(current_user_label=label))
 
         if tool_specs:
             parts.append(self._render_tool_awareness(tool_specs))

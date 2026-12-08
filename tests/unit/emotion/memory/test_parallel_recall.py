@@ -24,13 +24,21 @@ from smartbutler.emotion.memory.facade import MemoryContext, MemoryFacade
 
 
 class _SlowRetriever:
-    """假召回器:固定耗时。"""
+    """假召回器:固定耗时。
+
+    ⚠️ ``speaker`` 参数是 2026-12-05 加的(说话人亲和度加权)——
+    这里必须收下,否则 facade 调它会 TypeError,整个召回链静默失败
+    (``facade.long_recall_failed``)→ 测试断言"长期召回仍应执行"就挂。
+    """
 
     def __init__(self, delay: float = 0.2) -> None:
         self.delay = delay
         self.calls = 0
 
-    async def recall(self, query, k=5, min_importance=0.0, tag=None, min_score=0.0):
+    async def recall(
+        self, query, k=5, min_importance=0.0, tag=None, min_score=0.0,
+        speaker: str = "",
+    ):
         self.calls += 1
         await asyncio.sleep(self.delay)
         return []

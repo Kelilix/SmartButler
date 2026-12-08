@@ -136,6 +136,34 @@ def user_tag(user_id: str | None) -> str:
     return f"user:{uid or UNKNOWN_USER}"
 
 
+#: 任务类别 → 中文标签(给 LLM 看的**客观分类**)
+#:
+#: 🆕 2026-12-05。为什么要亮出分类:
+#:
+#: 实测(黄金用例 task_with_chitchat)——
+#:   用户:"明天出差,帮我订票" → "对了今天周几" → "帮我看看明天天气"
+#:   问  :"我明天要办几件事"
+#:   管家答:"两件:出差、查看明日天气"   ← **闲聊/临时查询被算成一件正事**
+#:
+#: 召回块和短期块里这三条**长得一模一样**,LLM 分不出哪条是"要办的事"。
+#: 但客观分类**本来就有** —— 任务分类器给每个 task 都打了 category。
+#:
+#: ⚠️ 这里**只陈述事实**("这条是闲聊,那条是正事"),
+#: 不下指令("所以你应该答一件")—— 怎么回答仍然由 LLM 判断。
+#:
+#: 📍 放在 levels.py 是因为**两处都要用**:
+#:    长期召回块(facade) + 短期 task 摘要块(short_term_view)。
+CATEGORY_LABELS: dict[str, str] = {
+    "booking": "正事·预订",
+    "phone_call": "正事·打电话",
+    "web_parse": "临时查询(随口一问,不算正事)",
+    "chitchat": "闲聊(随口一问,不算正事)",
+    "info_query": "临时查询(随口一问,不算正事)",
+    "reminder": "正事·提醒",
+    "other": "其他",
+}
+
+
 def task_tag(task_id: str | None) -> str:
     """生成 task 锚点 tag(``task:task_abc``)。空值返回 ""(不写该 tag)。"""
     tid = (task_id or "").strip()

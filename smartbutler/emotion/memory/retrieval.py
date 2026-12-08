@@ -14,6 +14,7 @@ from typing import Any
 
 from smartbutler.capabilities.embedding.base import Embedder, EmbedderError
 from smartbutler.emotion.memory.importance import ImportanceScorer
+from smartbutler.emotion.memory.levels import parse_user_tag
 from smartbutler.emotion.memory.long_term import LongTermStore
 from smartbutler.utils.logging import get_logger
 
@@ -46,6 +47,18 @@ class RetrievalHit:
 
 class MemoryRetriever:
     """``remember`` + ``recall`` + 衰减重排序。"""
+
+    #: 🆕 2026-12-05: **说话人亲和度加权系数**。
+    #:
+    #: 当前说话人自己说的 fact,排序分乘这个系数(>1 = 排前面)。
+    #:
+    #: 为什么需要:用户问"我同事是谁"时,语义最像的往往是**别人**说的
+    #: "我同事张伟" —— 别人的"我"不是用户的"我"。不加权的话,
+    #: LLM 拿到的第一条就是别人的记忆 → 跨说话人串台。
+    #:
+    #: 为什么是加权不是过滤:别人的记忆**也有价值**
+    #: (女主人当然该知道丈夫的同事是谁),只是不该排在用户自己的前面。
+    _SPEAKER_BOOST = 1.5
 
     def __init__(
         self,
@@ -127,6 +140,7 @@ class MemoryRetriever:
         tag: str | None = None,
         now: datetime | None = None,
         min_score: float = 0.0,
+        speaker: str = "",
     ) -> list[dict[str, Any]]:
         """召回相关记忆,按 ``重要性 + 时间衰减`` 重排序。
 
@@ -140,6 +154,8 @@ class MemoryRetriever:
             min_score: 相似度下限(作用在**归一化后**的 raw_norm,0-1)。
                 低于此值的候选直接丢弃,避免"库里只剩弱相关条目"时
                 把噪声当结果返回(默认 0.0 = 不额外过滤,向后兼容)。
+            speaker: 🆕 2026-12-05,当前说话人的 user_id。
+                用于**说话人亲和度加权**(见 ``_SPEAKER_BOOST``)。
         """
         if not query or not query.strip():
             return []
@@ -197,6 +213,23 @@ class MemoryRetriever:
                 continue
             # 综合:similarity(0-1) * time_decay(0-1) * importance_weight(0.5-1.0)
             final = raw_norm * decay * (0.5 + importance / 2.0)
+            # 🆕 2026-12-05: **说话人亲和度加权**。
+            #
+            # 为什么需要(实测踩到的真实缺陷,多人场景):
+            #   女主人问"我同事是谁" → 向量召回命中的是**丈夫**说的
+            #   "我同事张伟是后端工程师"(语义最像"同事")。
+            #   丈夫自己的记忆里没有"同事" → LLM 只看到这一条,
+            #   就把丈夫的同事当成了女主的同事 → **跨说话人串台**。
+            #
+            # 事实的归属是**客观的**(`user:` tag = 说话人),所以
+            # 排序时就应该用上:当前说话人自己说的,相关性更贴近"我的"。
+            #
+            # ⚠️ 不是**过滤**而是**加权** —— 别人的记忆仍有价值
+            # (女主人也该知道丈夫的同事是谁),只是排在后面。
+            if speaker:
+                owner = parse_user_tag(h.get("tags", []) or [])
+                if owner == speaker:
+                    final *= self._SPEAKER_BOOST
             hit = RetrievalHit(
                 key=h["key"],
                 content=h.get("content", ""),

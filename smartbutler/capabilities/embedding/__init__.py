@@ -16,6 +16,10 @@
 from __future__ import annotations
 
 from smartbutler.capabilities.embedding.base import Embedder
+from smartbutler.capabilities.embedding.cached import (
+    DEFAULT_MAX_ENTRIES,
+    CachedEmbedder,
+)
 from smartbutler.capabilities.embedding.config import (
     EmbeddingSettings,
     load_embedding_settings,
@@ -29,6 +33,8 @@ __all__ = [
     "EmbeddingSettings",
     "QwenEmbedder",
     "StubEmbedder",
+    "CachedEmbedder",
+    "DEFAULT_MAX_ENTRIES",
     "build_default_embedder",
     "load_embedding_settings",
 ]
